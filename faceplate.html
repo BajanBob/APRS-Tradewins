@@ -706,6 +706,7 @@ details.more summary::-webkit-details-marker{display:none}
     </div>
 
     <div class="pane on" id="p-radio">
+      <div class="set wide note" id="diag-box" style="display:none"></div>
       <div class="set"><label>TNC type</label>
         <select class="inset" data-k="tnc" id="f-tnc">
           <option value="sound">Built-in sound modem (AFSK 1200)</option>
@@ -1273,6 +1274,26 @@ details.more summary::-webkit-details-marker{display:none}
       <div id="hfc-heard"><div class="chat-empty">Nothing heard yet.</div></div>
       <div id="hfc-selcal"></div>
       <div class="note">Calls are clear-text amateur signals and carry your callsign. Tradewind listens anywhere on HF but transmits only inside the amateur HF bands - your licence and band plan decide the rest. Selcall uses standard CCIR 493-4 for Barrett / Codan / Icom radios, or Gale - Tradewind's open calling mode - between Tradewind stations; ALE follows MIL-STD-188-141 2G and is meant to work with other amateur ALE stations (try it on air first). Codan / Barrett OEM formats and encrypted calls are not included.</div>
+    </details>
+    <details class="heard" id="pic-box">
+      <summary>PICTURES - COFDMTV &amp; SSTV <span id="pic-n"></span></summary>
+      <div class="note" id="pic-now" style="margin-top:8px">Pictures are off.</div>
+      <label class="chk" style="margin:8px 0"><input type="checkbox" data-k="pic_enabled"> Pictures: receive COFDMTV and SSTV pictures from the radio, and send pictures</label>
+      <div class="more-row"><label>Picture frequency (MHz)<input class="inset" data-k="pic_freq" list="pic-freqs" placeholder="14.233" style="width:8em"></label>
+        <label>Radio mode<select class="inset" data-k="pic_radio_mode"><option value="">Automatic (USB on HF, FM on VHF/UHF)</option><option value="usb">USB data</option><option value="fm">FM data</option></select></label>
+        <label>COFDMTV centre (Hz, 0 = auto)<input class="inset" data-k="pic_carrier" data-num type="number" min="0" max="3000" step="50" style="width:6em"></label></div>
+      <datalist id="pic-freqs"></datalist>
+      <label class="chk" style="margin:4px 0"><input type="checkbox" data-k="pic_manual"> No CAT link: my radio is set by hand to the picture frequency when I send</label>
+      <div class="more-row"><button class="btn" type="button" id="pic-watch">WATCH PICTURE FREQUENCY</button></div>
+      <div class="note" style="margin-top:8px"><b>SEND A PICTURE</b></div>
+      <div class="more-row"><label>Mode<select class="inset" data-k="pic_mode" id="pic-mode" style="width:24em"></select></label>
+        <label>Picture<input type="file" id="pic-file" accept="image/*" class="inset"></label></div>
+      <div class="more-row"><label class="chk"><input type="checkbox" id="pic-stamp" checked> Put my callsign on the picture</label></div>
+      <div id="pic-prev" class="note"></div>
+      <div class="more-row"><button class="btn accent" type="button" id="pic-send" disabled>SEND PICTURE</button></div>
+      <div class="note" style="margin-top:8px"><b>RECEIVED PICTURES</b> <button class="btn" type="button" id="pic-refresh">REFRESH</button></div>
+      <div id="pic-gallery" class="rx-gal"><div class="chat-empty">Nothing received yet.</div></div>
+      <div class="note">COFDMTV is the digital picture mode of the Shredpix / Assempix apps (aicodix): the whole picture arrives error-free in 9-24 s, or not at all. SSTV is the classic analog picture mode understood by MMSSTV, QSSTV, Robot36 and Nexus. Tradewind listens for both on whatever the radio hears; WATCH keeps the radio on the picture frequency (APRS on this radio waits). Pictures are sent only on the picture frequency, never on 144.390 or a satellite frequency. Pictures are clear-text amateur signals: your callsign travels in the COFDMTV header - for SSTV, tick "Put my callsign on the picture".</div>
     </details>
     <details class="heard" id="relay-box">
       <summary>SEND THROUGH A RELAY STATION</summary>
@@ -2087,6 +2108,20 @@ $('#field-close').onclick = ()=>dlg('#field').close();
 $('#field-copy').onclick = ()=>toast(copyText(fieldTxt) ? 'Copied' : 'Could not copy', true);
 $('#field-share').onclick = ()=>shareText('Tradewind field test', fieldTxt);
 
+/* ---------- v3.28 receiver diagnosis ---------- */
+function renderDiag(list){
+  const b = $('#diag-box'); if (!b) return;
+  if (!list || !list.length){ b.style.display='none'; return; }
+  const col = {ok:'#7ee787', warn:'#f2cc60', bad:'#ff7b70'};
+  b.style.display='';
+  b.innerHTML = '<b>RECEIVER CHECK</b><br>' + list.map(x=>`<span style="color:${col[x.lvl]||'inherit'}">●</span> ${esc(x.text)}` +
+    (x.act==='tune' ? ' <button class="btn" type="button" data-diag="tune">TUNE</button>' : '')).join('<br>');
+}
+document.addEventListener('click', async e=>{
+  const a = e.target && e.target.dataset && e.target.dataset.diag; if (!a) return;
+  const j = await api('/api/diag', {action:a}); toast(j.ok ? j.msg : (j.errors||['Failed'])[0], !!j.ok);
+});
+
 /* ---------- state poll ---------- */
 function led(id, on){ $(id).classList.toggle('on', !!on); }
 async function poll(){
@@ -2106,6 +2141,7 @@ async function poll(){
   $('#power-txt').textContent = running ? 'ON' : 'OFF';
   ['#b-bcn','#b-test','#b-chk'].forEach(b=>$(b).disabled = !running);
   drawMatrix(s.matrix);
+  renderDiag(s.diag);
   if (running) alertOpenings(s.matrix); else prevOpen = null;
   if (s.tc){
     if (prevTc !== null && s.tc.seq > prevTc && s.tc.alerts.length){
@@ -3401,6 +3437,91 @@ function hfInit(){
   setInterval(pollHF, 2000);
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', hfInit); else hfInit();
+// ---- v3.28 pictures (COFDMTV + SSTV)
+let picLast = null, picData = null;
+function picRender(p){
+  picLast = p; if (!p) return;
+  const now = $('#pic-now'); if (!now) return;
+  const fl = $('#pic-freqs'); if (fl && !fl._done && p.freqs){ fl._done = true; fl.innerHTML = p.freqs.map(f=>`<option value="${f.value}">${esc(f.label)}</option>`).join(''); }
+  const ms = $('#pic-mode'); if (ms && !ms._done && p.modes){ ms._done = true; const cur = (typeof cfg!=='undefined' && cfg.pic_mode) || ms.value || 'cofdm8';
+    ms.innerHTML = p.modes.map(m=>`<option value="${m.value}">${esc(m.label)}</option>`).join(''); ms.value = cur; }
+  if (!p.on){ now.textContent = p.why || 'Pictures are off.'; $('#pic-n').textContent=''; return; }
+  const lv = p.level_db==null ? '' : ` · audio ${p.level_db} dBFS`;
+  now.innerHTML = `<b>${esc(p.status)}</b>${lv}${p.cat ? '' : ' · no CAT link: set the radio by hand'}`;
+  $('#pic-watch').textContent = p.watch ? 'STOP WATCHING (BACK TO APRS)' : 'WATCH PICTURE FREQUENCY';
+  $('#pic-n').textContent = p.sending ? '● SENDING' : p.watch ? '● WATCHING' : '';
+  const sig = (p.last||[]).map(x=>x.name).join('|');
+  if (sig !== picRender._sig){ picRender._sig = sig; picGallery(); }
+}
+async function picGallery(){
+  const g = $('#pic-gallery'); if (!g) return;
+  try {
+    const d = await (await fetch('/api/rx', {cache:'no-store'})).json();
+    const items = (d.items||[]).filter(x=>x.path.startsWith('pictures/') && x.kind==='image');
+    const u = p => '/api/rx/file?p=' + encodeURIComponent(p);
+    g.innerHTML = items.length ? items.map(x=>`<figure><a href="${u(x.path)}" target="_blank" rel="noopener"><img loading="lazy" src="${u(x.path)}" alt="${esc(x.name)}"></a><figcaption>${esc(x.name.replace(/^\d{8}-\d{6}_/,'').replace(/\.\w+$/,''))} · ${new Date(x.t*1000).toLocaleString([], {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'})}</figcaption></figure>`).join('')
+      : '<div class="chat-empty">Nothing received yet.</div>';
+  } catch(_){}
+}
+async function pollPics(){
+  const b = $('#pic-box'); if (!b || (!b.open && picLast && !picLast.on)) return;
+  try { picRender(await api('/api/pics')); } catch(e){}
+}
+function picStamp(ctx, w, h){
+  if (!$('#pic-stamp').checked) return;
+  const call = (typeof cfg!=='undefined' && cfg.call) || ''; if (!call) return;
+  const fs = Math.max(12, Math.round(h/12)); ctx.font = `bold ${fs}px sans-serif`; ctx.textBaseline = 'top';
+  ctx.lineWidth = Math.max(2, fs/6); ctx.strokeStyle = '#000'; ctx.fillStyle = '#fff';
+  ctx.strokeText(call, fs/3, fs/4); ctx.fillText(call, fs/3, fs/4);
+}
+async function picPrepare(){
+  picData = null; $('#pic-send').disabled = true;
+  const f = $('#pic-file').files[0]; if (!f || !picLast) { $('#pic-prev').textContent=''; return; }
+  const img = await createImageBitmap(f);
+  const mode = $('#pic-mode').value;
+  const cv = document.createElement('canvas'), ctx = cv.getContext('2d');
+  if (mode.startsWith('sstv')){
+    const [w,h] = picLast.sstv[mode]; cv.width = w; cv.height = h;
+    const sc = Math.max(w/img.width, h/img.height), dw = img.width*sc, dh = img.height*sc;
+    ctx.drawImage(img, (w-dw)/2, (h-dh)/2, dw, dh); picStamp(ctx, w, h);
+    const px = ctx.getImageData(0,0,w,h).data, rgb = new Uint8Array(w*h*3);
+    for (let i=0,j=0;i<px.length;i+=4){ rgb[j++]=px[i]; rgb[j++]=px[i+1]; rgb[j++]=px[i+2]; }
+    let bin=''; for (let i=0;i<rgb.length;i+=8192) bin += String.fromCharCode.apply(null, rgb.subarray(i,i+8192));
+    picData = btoa(bin);
+    $('#pic-prev').innerHTML = `<img src="${cv.toDataURL()}" style="max-width:320px;border:1px solid var(--edge)"> ${w}x${h}`;
+  } else {
+    const max = picLast.cofdm_max || 5380; let side = 320, blob = null;
+    for (; side >= 96 && !blob; side = Math.round(side*0.8)){
+      const sc = Math.min(1, side/Math.max(img.width, img.height)); cv.width = Math.max(16, Math.round(img.width*sc)); cv.height = Math.max(16, Math.round(img.height*sc));
+      ctx.drawImage(img, 0, 0, cv.width, cv.height); picStamp(ctx, cv.width, cv.height);
+      let lo = 0.05, hi = 0.95, best = null;
+      for (let k=0;k<7;k++){ const q=(lo+hi)/2; const b = await new Promise(r=>cv.toBlob(r,'image/jpeg',q)); if (b.size<=max){ best=b; lo=q; } else hi=q; }
+      blob = best;
+    }
+    if (!blob) { $('#pic-prev').textContent = 'Could not make the picture small enough.'; return; }
+    const buf = new Uint8Array(await blob.arrayBuffer()); let bin=''; for (let i=0;i<buf.length;i+=8192) bin += String.fromCharCode.apply(null, buf.subarray(i,i+8192));
+    picData = btoa(bin);
+    $('#pic-prev').innerHTML = `<img src="${URL.createObjectURL(blob)}" style="max-width:320px;border:1px solid var(--edge)"> ${cv.width}x${cv.height}, ${buf.length} bytes`;
+  }
+  $('#pic-send').disabled = false;
+}
+async function picDo(body){
+  const j = await api('/api/pics', body);
+  if (j.ok){ toast(j.msg||'Done', true); if (j.pics) picRender(j.pics); } else toast((j.errors||['Failed'])[0]);
+}
+function picInit(){
+  if (!$('#pic-box')) return;
+  $('#pic-file').addEventListener('change', picPrepare);
+  $('#pic-mode').addEventListener('change', picPrepare);
+  $('#pic-stamp').addEventListener('change', picPrepare);
+  $('#pic-send').addEventListener('click', ()=>{ if (!picData) return toast('Choose a picture first'); picDo({action:'send', mode:$('#pic-mode').value, data:picData}); });
+  $('#pic-watch').addEventListener('click', ()=> picDo({action:'watch', on: !(picLast && picLast.watch)}));
+  $('#pic-refresh').addEventListener('click', picGallery);
+  $('#pic-box').addEventListener('toggle', ()=>{ if ($('#pic-box').open){ pollPics(); picGallery(); } });
+  pollPics(); setInterval(pollPics, 2000);
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', picInit); else picInit();
+
 const HELP = {
   lang:'The language of the face plate. Messages sent on the air stay in English.',
   tr_engine:'Translates chats: what you type is sent in English, and chats you receive are shown in your language. LibreTranslate on a computer on your own network keeps working when the internet is down.',
@@ -3422,6 +3543,10 @@ const HELP = {
   hf_call_format:'Standard CCIR 493-4 is the 4 / 6 digit selcall built into Barrett, Codan, Icom and similar HF radios: Selcall and Beacon calls work with them. Gale, the open Tradewind calling mode, adds your callsign, a signal report, page text, GPS, emergency and telcall, between Tradewind stations. Incoming calls in either format are always decoded.',
   hf_ccir_dots_s:'How long the dot pattern runs before a standard call. A scanning Barrett or Codan needs time to stop on your channel: 6 s is typical, up to 20 s for long scan lists.',
   hf_far_channels:'If the radio you call is scanning, how many channels it scans. Tradewind then sends a preamble of 0.5 s per channel plus 1 s (Barrett\'s rule), so the scanner stops on your channel in time.',
+  pic_enabled:'Listen for COFDMTV (Shredpix / Assempix) and SSTV pictures in the radio audio, and send pictures. Needs the built-in sound modem.',
+  pic_freq:'Where pictures are sent (and watched): e.g. 14.233 USB (20 m digital pictures), 14.230 USB (20 m SSTV) or a free 2 m FM simplex frequency. Never 144.390 or a satellite frequency.',
+  pic_carrier:'Centre of the COFDMTV signal in the audio (Hz). 0 = 1500 Hz (1700 Hz for the 3200 Hz-wide mode 10). Both stations do not need the same value - the receiver finds it.',
+  pic_mode:'COFDMTV mode 8 (QPSK, 16 s) is the safe default; 6, 7, 10 and 11 (8PSK) are faster but need a stronger signal; 13 is the narrowest (1600 Hz). SSTV modes reach every SSTV program but take 36 s to 4.5 minutes.',
   hf_capture:'Save a 25-second WAV and a notes file every time a selcall is heard, in the received/hf folder. Use RECORD LAST 30 s for anything Tradewind did not recognise.',
   hf_cw_id:'The standard selcall frame carries no callsign, so Tradewind sends your callsign in Morse after it (amateur identification).',
   hf_selcall_tones:'Which tone pair your selcalls use. Tradewind listens for all of them and answers each caller in its own tones. 1700/1870 Hz is the amateur and land-mobile pair listed by HFLINK; 1615/1785 Hz is the marine pair Tradewind v3.18 used.',

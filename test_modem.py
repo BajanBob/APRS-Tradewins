@@ -88,6 +88,7 @@ def main():
     test_v327()
     test_v3171()
     test_hf()
+    test_v328()
     test_android_imports()
     test_faceplate_js()
     print("All self-tests passed")
@@ -2038,6 +2039,105 @@ def test_v327():
     assert any("Tradewind Fast" in e for e in errs)
     assert any("sound modem" in e for e in app.validate(dict(app.DEFAULTS, call="8P5AB", tnc="kiss_tcp", modem="9600")))
     print("v3.27 ok (9600 G3RUH + Tradewind Fast OFDM QPSK..64-QAM, multi-packet transmissions, data-port file transfer)")
+
+
+def test_v328():
+    """v3.28 pictures: COFDMTV (aicodix-compatible) and SSTV, sent and received through the sound modem."""
+    import os, tempfile, time as _t
+    import numpy as np
+    import cofdmtv, pictures, satrx
+    import app
+    rng = np.random.default_rng(7)
+    jpg = b"\xff\xd8\xff\xe0" + bytes(rng.integers(0, 256, 3000, dtype=np.uint8)) + b"\xff\xd9"
+    # format details that must match Shredpix / Assempix bit for bit
+    assert sum(cofdmtv.mls(cofdmtv.COR_SEQ_POLY, 127)) == 64          # maximum-length sequence: 64 ones in 127
+    assert cofdmtv.base37_str(cofdmtv.base37("8P5AB")) == "8P5AB"
+    assert cofdmtv.call_from_air(cofdmtv.base37_str(cofdmtv.base37(cofdmtv.call_for_air("8P5AB-10")))) == "8P5AB-10"
+    assert int(pictures.cofdmtv.frozen("a").sum()) == 21728 and int(pictures.cofdmtv.frozen("b").sum()) == 21440
+    # loopback with noise, frequency offset and sound-card clock error, at 48 and 44.1 kHz
+    for mode, rate in ((8, 48000), (11, 44100)):
+        a = cofdmtv.encode(jpg, "8P5AB-10", mode, rate, level=0.5).astype(float)
+        n = len(a)
+        a = np.interp(np.arange(int(n * 1.00003)) / 1.00003, np.arange(n), a)
+        z = cofdmtv.analytic(a) * np.exp(2j * np.pi * 23.0 * np.arange(len(a)) / rate)
+        x = np.concatenate([np.zeros(rate // 2), z.real, np.zeros(rate // 2)])
+        x = x + rng.normal(0, 0.01, len(x))
+        got = cofdmtv.decode_audio(x, rate)
+        assert got and got[0]["call"] == "8P5AB-10" and got[0]["mode"] == mode, got
+        assert pictures.trim_picture(got[0]["payload"]) == (jpg, "jpg")
+    assert cofdmtv.decode_audio(rng.normal(0, 0.1, 48000 * 20), 48000) == []          # no false pictures
+    try:
+        cofdmtv.encode(jpg, "8P5AB", 10, 48000, carrier=1500)
+        raise AssertionError("mode 10 at 1500 Hz would fall below 0 Hz")
+    except ValueError:
+        pass
+    # SSTV: all modes encode and decode
+    img = (rng.random((256, 320, 3)) * 40 + 100).astype(np.uint8)
+    for vis in (8, 40, 56, 93):
+        p = satrx.sstv_decode(np.concatenate([np.zeros(16000), satrx.sstv_encode(img, vis, 16000)]), 16000)
+        assert p and p[0][0] == satrx.SSTV_MODES[vis]["name"], vis
+    assert abs(satrx.sstv_seconds(44) - 114.3) < 1.5 and abs(satrx.sstv_seconds(95) - 126.1) < 1.5
+    # picture frequencies: never APRS or satellites
+    assert pictures.check_freq("14.233")[0] == 14233000 and pictures.check_freq("144.500")[0]
+    for bad in ("144.390", "145.825", "436.795", "10.1476", "x"):
+        assert pictures.check_freq(bad)[0] is None, bad
+    # the picture centre: audio tap in, files out; send goes through send_audio(picture=True)
+    d = tempfile.mkdtemp()
+    logs, sent = [], []
+    pc = pictures.PictureCenter({"pic_freq": "14.233"}, d, 48000, transmit=lambda a, max_s, picture: sent.append((len(a), max_s, picture)),
+                                tune=lambda hz, mode: True, home=lambda: None, log=logs.append)
+    pc.start()
+    x = np.concatenate([np.zeros(24000), cofdmtv.encode(jpg, "J69XY", 13, 48000, level=0.5), np.zeros(96000)])
+    for i in range(0, len(x), 4800):
+        pc.feed(x[i:i + 4800])
+        while pc.q.qsize() > 100:
+            _t.sleep(0.02)
+    t0 = _t.time()
+    while not pc.last and _t.time() - t0 < 60:
+        _t.sleep(0.2)
+    pc.stop()
+    assert pc.last and pc.last[0]["from"] == "J69XY", (pc.status, logs)
+    assert open(os.path.join(d, pc.last[0]["name"]), "rb").read() == jpg
+    pc.sending = None
+    secs = pc.send("cofdm8", jpg, "8P5AB")
+    t0 = _t.time()
+    while not sent and _t.time() - t0 < 10:
+        _t.sleep(0.05)
+    assert sent and sent[0][2] is True and sent[0][1] > secs and 14 < secs < 17, (sent, secs)
+    # sound modem: pictures may run long and do not use the APRS airtime allowance
+    assert tnc.PIC_MAX_S >= 270
+    # v3.28 radio read-back, auto-recovery and the receiver check (Nexus idea: name the actual fault)
+    class _Dead:
+        def reset_input_buffer(self): pass
+        def flush(self): pass
+        def write(self, b): pass
+        def read(self, n): return b""
+    ic = tnc.CivPTT("COMx", 9600, "7C")
+    good = FakeIcom(hz=144_174_000)
+    good.mode = [0x01, 0x01]
+    ic.ser = _Dead()
+    tr = tnc.SoundModemTNC(ptt=ic, tune_hz=144_390_000)
+    assert tr.radio_check(1000.0) is None and tr.cat_fails == 1 and tr.cat_next == 1030.0, tr.cat_status
+    assert tr.radio_check(1010.0) is None and tr.cat_fails == 1                      # backing off: not asked yet
+    ic.ser = good                                                                     # radio switched back on
+    tr.radio_check(1031.0)
+    assert good.hz == 144_390_000 and good.mode[0] == 0x05 and tr.cat_fails == 0, "recovered and re-tuned"
+    good.hz, good.mode = 144_174_000, [0x01, 0x01]
+    tr.cat_next = 0
+    rn = tr.radio_check(1040.0)
+    assert rn["hz"] == 144_174_000 and rn["mode"].startswith("USB"), rn
+    st = app.Station.__new__(app.Station)
+    st.cfg = dict(app.DEFAULTS, tnc="sound", modem="1200")
+    st.tnc, st.running, st.iss_tuned, st.hf, st.pics, st.qsy_hz = tr, True, False, None, None, None
+    st.started_at = 1000.0
+    tr.audio_chunks, tr.audio_level, tr.audio_peak = 10, 0.05, 0.3
+    d = st.radio_diag(1041.0)
+    bad = [x for x in d if x["lvl"] == "bad"]
+    assert bad and "144.174" in bad[0]["text"] and "144.390" in bad[0]["text"] and bad[0]["act"] == "tune", d
+    assert st.diag_action({"action": "tune"}).startswith("Radio set to 144.390") and good.hz == 144_390_000
+    tr.audio_peak = 1.0
+    assert any("clipping" in x["text"] for x in st.radio_diag(1042.0))
+    print("v3.28 ok: COFDMTV pictures (Shredpix/Assempix format), SSTV send + receive, picture frequency guard")
 
 
 if __name__ == "__main__":

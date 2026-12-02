@@ -172,6 +172,28 @@ class RigctldPTT(PTT):
             self._ask(f"M {st['mode']} {st.get('pb', '0')}")
 
 
+_CIV_MODES = {0: "LSB", 1: "USB", 2: "AM", 3: "CW", 4: "RTTY", 5: "FM", 6: "WFM", 7: "CW-R", 8: "RTTY-R", 0x17: "DV"}
+_YAESU_MODES = {"1": "LSB", "2": "USB", "3": "CW", "4": "FM", "5": "AM", "6": "RTTY", "7": "CW-R", "8": "DATA-LSB",
+                "9": "RTTY-R", "A": "DATA-FM", "B": "FM-N", "C": "DATA-USB", "D": "AM-N", "E": "C4FM"}
+
+
+def radio_mode_text(mode, data=None):
+    """Mode as the radio reports it (CI-V [mode, filter], Yaesu MD letter, rigctld name) -> 'FM', 'USB-D' ..."""
+    if isinstance(mode, (list, tuple)) and mode:
+        t = _CIV_MODES.get(mode[0], f"mode {mode[0]}")
+        return t + ("-D" if data and data[0] else "")
+    if isinstance(mode, str) and len(mode) == 1:
+        return _YAESU_MODES.get(mode.upper(), mode)
+    if isinstance(mode, str):
+        return {"PKTUSB": "USB-D", "PKTFM": "FM-D", "PKTLSB": "LSB-D"}.get(mode.upper(), mode.upper())
+    return "?"
+
+
+def radio_mode_kind(text):
+    t = (text or "").upper()
+    return "fm" if "FM" in t else "usb" if "USB" in t else "lsb" if "LSB" in t else t.lower()
+
+
 def _civ_addr(addr):
     return int(str(addr), 16) if isinstance(addr, str) else int(addr)
 
@@ -492,6 +514,7 @@ AIRTIME_PCT_ROBUST = 25      # Robust HF: one message takes 12-45 s, so 25% (150
 FAST_MODEMS = ("9600", "twfast")   # v3.27: data-port modems (fastmodem.py)
 PTT_MAX_S = {"1200": 10, "300": 20, "robust": 50, "robust_dx": 100, "robust_fm": 50, "9600": 10, "twfast": 10}   # longest single transmission (watchdog)
 HF_MAX_S = 60                # v3.18: longest HF Selcall / ALE call (a scanning call covers the channel list)
+PIC_MAX_S = 300              # v3.28: longest picture (COFDMTV ~9-24 s, SSTV up to Scottie DX ~270 s)
 
 
 class AirtimeGuard:
@@ -562,6 +585,11 @@ class SoundModemTNC(BaseTNC):
         self.audio_level = 0.0
         self.audio_taps = []       # v3.16 satellite receivers: callables given each block of received audio
         self.noise_floor = None    # quietest recent audio level: the reference for carrier sense
+        self.audio_peak = 0.0      # v3.28 loudest sample in the last second (clipping check)
+        self.audio_chunks = 0      # blocks of audio received (0 = the input device sends nothing)
+        self.radio_now = None      # v3.28 last frequency / mode read back from the radio {hz, mode, t}
+        self.cat_fails = 0         # consecutive CAT read failures
+        self.cat_next = 0.0        # when to ask the radio again
         self.txq = queue.Queue()
         self.burst_depth = 8 if self.modem in FAST_MODEMS else 1   # v3.27: frames sent per key-up
         if self.modem == "9600":
@@ -643,10 +671,43 @@ class SoundModemTNC(BaseTNC):
             total += len(a) / self.rate
         return np.concatenate(parts)
 
-    def send_audio(self, audio, max_s=30.0):
+    def send_audio(self, audio, max_s=30.0, picture=False):
         """v3.18: queue a ready-made waveform (HF Selcall / ALE call) for transmission. It gets the same
-        listen-before-transmit, airtime limit, PTT and transmit watchdog as a packet."""
-        self.txq.put(("audio", audio, min(float(max_s), HF_MAX_S)))
+        listen-before-transmit, airtime limit, PTT and transmit watchdog as a packet.
+        v3.28 picture=True: a picture on the picture frequency (not the APRS channel) - up to PIC_MAX_S, and it
+        does not use up the APRS airtime allowance."""
+        if picture:
+            self.txq.put(("audio", audio, min(float(max_s), PIC_MAX_S), True))
+        else:
+            self.txq.put(("audio", audio, min(float(max_s), HF_MAX_S)))
+
+    def radio_check(self, now=None):
+        """v3.28: read the radio's frequency and mode back over CAT (at most every 30 s). If the radio stopped
+        answering, back off (30 s, 60 s, ... up to 5 min) and, when it answers again, put it back on the
+        station frequency - so a radio switched off and on again needs no restart of Tradewind."""
+        now = time.time() if now is None else now
+        if not getattr(self.ptt, "can_tune", False) or now < self.cat_next or self.tx_active:
+            return self.radio_now
+        with self.cat_lock:
+            try:
+                st = self.ptt.read_state() or {}
+                if not st.get("hz"):
+                    raise IOError("no reply")
+            except Exception:
+                self.cat_fails += 1
+                self.cat_next = now + min(300, 30 * self.cat_fails)
+                self.radio_now = None
+                self.cat_status = f"radio not answering CAT - trying again in {int(self.cat_next - now)} s"
+                return None
+        recovered = self.cat_fails > 0 or "failed" in (self.cat_status or "")
+        self.cat_fails, self.cat_next = 0, now + 30
+        self.radio_now = {"hz": int(st["hz"]), "mode": radio_mode_text(st.get("mode"), st.get("data")), "t": now}
+        if recovered and self.tune_hz:
+            if self.tune(self.tune_hz):
+                self.cat_status = "radio answering again - " + self.cat_status
+                self.radio_now = None
+                self.cat_next = now + 2
+        return self.radio_now
 
     def _restore_radio(self):
         if self.cat_saved and self.cat_restore and self.ptt.can_tune:
@@ -671,6 +732,8 @@ class SoundModemTNC(BaseTNC):
                     except queue.Empty:
                         continue
                     self.audio_level = float((chunk ** 2).mean() ** 0.5)
+                    self.audio_peak = float(abs(chunk).max()) if len(chunk) else 0.0
+                    self.audio_chunks += 1
                     for tap in list(self.audio_taps):
                         try:
                             tap(chunk)
@@ -710,7 +773,8 @@ class SoundModemTNC(BaseTNC):
             if self.channel_busy():
                 self.txq.put(frame)
                 continue
-            raw = isinstance(frame, tuple) and len(frame) == 3 and frame[0] == "audio"
+            raw = isinstance(frame, tuple) and len(frame) in (3, 4) and frame[0] == "audio"
+            pic = raw and len(frame) == 4 and frame[3]
             try:
                 if raw:                      # HF Selcall / ALE waveform, already made at self.rate
                     np = afsk.np
@@ -733,7 +797,7 @@ class SoundModemTNC(BaseTNC):
             if dur > limit:
                 self.error = f"transmit refused: {dur:.0f} s is longer than the {limit} s transmit limit"
                 continue
-            wait = self.airtime.wait(dur)
+            wait = 0 if pic else self.airtime.wait(dur)
             if wait > 0:                    # over 10% of the last 10 minutes: hold until there is room
                 self.error = (f"airtime limit ({self.airtime.budget * 100 / self.airtime.window:.0f}% of 10 min)"
                               f" - next transmission in {int(wait)} s")
@@ -745,7 +809,8 @@ class SoundModemTNC(BaseTNC):
                 self.tx_active = True
                 watchdog.start()
                 self.ptt.key(True)
-                self.airtime.add(dur)
+                if not pic:
+                    self.airtime.add(dur)
                 sd.play(audio, self.rate, device=self.out_dev, blocking=True)
                 self.tx_count += 1
                 if self.error.startswith(("channel busy", "airtime limit")):

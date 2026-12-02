@@ -103,6 +103,28 @@ licence profiles by grid square, with the research behind each item: [docs/ROADM
 - v3.22's face plate had a JavaScript error (an apostrophe in the new Gale help text), so its buttons and panels
   did not work. Fixed, and the test suite now checks that the face plate's JavaScript parses. Use 3.22.1 for testing.
 
+## What's new in 3.28: pictures by radio (COFDMTV and SSTV), receiver check, radio recovery
+
+- **COFDMTV pictures** - send and receive pictures in the format of the Shredpix / Assempix apps (aicodix).
+  The whole picture (JPEG / PNG / WebP, up to 5380 bytes) arrives error-free in 9-24 s inside a 1.6-3.2 kHz
+  SSB or FM channel, or not at all. Modes 6-13 (8PSK and QPSK, polar code + CRC-32). Tradewind's decoder is a
+  Python port of the open-source aicodix decoder and was checked against it both ways: pictures made by the
+  aicodix encoder decode in Tradewind, Tradewind's transmissions are sample-for-sample the same as the
+  aicodix encoder's, and in white noise both decoders stop at the same signal level (mode 8 about +7 dB,
+  mode 6 about +11 dB SNR in 2.5 kHz).
+- **SSTV** - send and receive Robot 36, Martin M1 / M2, Scottie S1 / S2 / DX and PD50 / 90 / 120 / 180, the
+  analog picture modes of MMSSTV, QSSTV and Robot36. Your callsign can be printed on the picture.
+- **PICTURES panel** (main screen): Tradewind listens for both kinds all the time while the station is on.
+  WATCH keeps the radio on the picture frequency (default 14.233 USB; 14.230, 144.500 FM and others in the
+  list). Pictures are only sent on the picture frequency - never 144.390, HF APRS or a satellite frequency -
+  and do not use up the APRS airtime allowance. With a CAT link Tradewind moves the radio there and back.
+- **Receiver check** (RADIO / TNC tab), after an idea in Nexus by KD9TAW: says which fault it is - radio on the
+  wrong frequency or the right frequency in the wrong mode (with a TUNE button), no audio from the input device,
+  squelch closed, audio clipping, radio not answering CAT - and when the last packet was decoded.
+- **Radio recovery**: Tradewind reads the radio's frequency back every 30 s. If the radio stops answering it
+  backs off (30 s up to 5 min) and, when the radio answers again, puts it back on the station frequency - no
+  restart needed after the radio is switched off and on.
+
 ## What's new in 3.27: 9600 baud and Tradewind Fast - built-in modems for the radio's data port
 
 Two new choices under MENU > RADIO / TNC > Modem (sound card). Both need the radio's flat data audio: the 6-pin mini-DIN DATA jack, or the radio's 9600 / USB data setting. They don't work through the mic and speaker.

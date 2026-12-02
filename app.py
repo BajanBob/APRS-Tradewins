@@ -39,6 +39,7 @@ import translate as trmod
 import twfile
 import icsforms
 import patlink
+import pictures as picmod
 import osint as osintmod
 import vhf_prop_aprs as eng
 import wx
@@ -53,7 +54,7 @@ except ImportError:
 EDITION = commander.EDITION if commander else "amateur"
 
 APP_NAME = "Tradewind"
-APP_VERSION = "3.27.4"
+APP_VERSION = "3.28"
 APP_TITLE = commander.TITLE if commander else APP_NAME
 # When packaged as an .exe (PyInstaller) bundled files live in sys._MEIPASS
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -454,6 +455,8 @@ DEFAULTS = {
     "locate_by": "grid",              # grid | ip  (how your dot is placed)
     "directory_url": "https://tradewind-directory.YOURNAME.workers.dev",
     # v3.18 HF Calling: CCIR-493 style selcall (beacon / revertive LQA, page, GPS, emergency), 2G ALE, ARINC SELCAL rx
+    "pic_enabled": True, "pic_freq": "14.233", "pic_radio_mode": "", "pic_mode": "cofdm8",   # v3.28 pictures
+    "pic_carrier": 0, "pic_manual": False,
     "hf_enabled": False, "hf_ids": "", "hf_ale_addrs": "", "hf_channels": "", "hf_scan": False,
     "hf_dwell": 1.0, "hf_far_scans": False, "hf_revertive": True, "hf_ale_respond": True,
     "hf_selcal": False, "hf_selcall_tones": "lm", "hf_call_format": "ccir", "hf_ccir_dots_s": 6.0, "hf_cw_id": True, "hf_far_channels": 0, "hf_capture": True, "hf_sound_min": 0, "hf_ale_variant": "", "hf_preamble_s": 0,
@@ -849,6 +852,20 @@ def validate(cfg):
             errs.append("ISS path: " + check_path(cfg.get("iss_path")).removeprefix("RF path: "))
     if cfg.get("hf_enabled") and not no_radio:
         errs += hf_validate(cfg)
+    if cfg.get("pic_enabled") and cfg.get("tnc") == "sound":
+        hz, why = picmod.check_freq(cfg.get("pic_freq") or "14.233")
+        if not hz:
+            errs.append("Pictures: " + why + ".")
+        try:
+            picmod.mode_info(cfg.get("pic_mode") or "cofdm8")
+        except ValueError:
+            errs.append("Pictures: unknown picture mode.")
+        try:
+            car = int(cfg.get("pic_carrier") or 0)
+            if car and not 300 <= car <= 3000:
+                raise ValueError
+        except (TypeError, ValueError):
+            errs.append("Pictures: COFDMTV centre frequency must be 300-3000 Hz (or 0 for automatic).")
     if cfg.get("tnc") == "kiss_serial" and not cfg.get("kiss_serial"):
         errs.append("Choose the radio / TNC serial port.")
     return errs
@@ -982,6 +999,7 @@ class Station:
         self.air_pct_saved = None     # link A's normal airtime share while a QSY'd chat channel allows more
         self.pat = patlink.Pat()      # v3.26 bridge to Pat (Winlink client) running on this computer
         self.hf = None                # v3.18 HFCenter (HF selcall / ALE) while HF Calling is on
+        self.pics = None              # v3.28 PictureCenter (COFDMTV + SSTV) while the station is on
         self.mail_count = {}          # gateway: (callsign, date) -> emails sent today
         self.mail_next_poll = 0
         self.mail_error = ""
@@ -1093,7 +1111,9 @@ class Station:
                 self.chat = tncmod.ChatManager(c["call"], self._chat_send)
                 self._attach_chat()
             self._hf_start(c)
+            self._pic_start(c)
             self.running = True
+            self.started_at = time.time()
             self.openings = {}
             self._rf_was_live = self.rf_live()
             self.next_check = time.time() + 3
@@ -1118,6 +1138,7 @@ class Station:
             self._stop.set()
             self._wake.set()
             self._hf_stop()
+            self._pic_stop()
             for x in (self.tnc, self.isc, self.tnc2, self.kiss_srv):
                 try:
                     x and x.stop()
@@ -1174,6 +1195,12 @@ class Station:
                     self.next_check = time.time() + max(PSK_MIN_GAP, self.cfg["interval"] * 60)
             if self.dx_burst:
                 self.dx_burst_due(now)
+            tnc0 = self.tnc
+            if tnc0 is not None and hasattr(tnc0, "radio_check"):
+                try:
+                    tnc0.radio_check(now)          # v3.28: read the radio back; recover a radio that stopped answering
+                except Exception:
+                    pass
             if self.cfg.get("iss_enabled"):
                 try:
                     self._iss_tick(now)
@@ -1789,6 +1816,164 @@ class Station:
         except (AttributeError, ValueError):
             pass
 
+    # ---- v3.28 pictures by radio (COFDMTV + SSTV)
+    def _pic_start(self, c):
+        self.pics = None
+        if not c.get("pic_enabled") or self.commercial or c.get("tnc") != "sound":
+            return
+        taps = getattr(self.tnc, "audio_taps", None)
+        if taps is None or not hasattr(self.tnc, "send_audio"):
+            return
+        try:
+            pc = picmod.PictureCenter(c, self._rx_dir("pictures"), rate=getattr(self.tnc, "rate", 48000),
+                                      transmit=self.tnc.send_audio,
+                                      tune=self._pic_tune if self._can_cat() else None,
+                                      home=self._pic_home if self._can_cat() else None,
+                                      tx_busy=lambda: bool(getattr(self.tnc, "tx_active", False) or
+                                                           not self.tnc.txq.empty()),
+                                      log=lambda text: self.add_log("PIC", text))
+        except Exception as e:
+            self.add_log("ERR", f"Pictures not started: {e}")
+            return
+        taps.append(pc.feed)
+        pc.start()
+        self.pics = pc
+
+    def _pic_stop(self):
+        pc, self.pics = self.pics, None
+        if not pc:
+            return
+        pc.stop()
+        try:
+            self.tnc.audio_taps.remove(pc.feed)
+        except (AttributeError, ValueError):
+            pass
+
+    def _pic_tune(self, hz, mode):
+        tnc = self.tnc
+        return bool(tnc and tnc.tune(int(hz), mode))
+
+    def _pic_home(self):
+        tnc = self.tnc
+        home = self.qsy_hz or getattr(tnc, "tune_hz", None)
+        if tnc and home:
+            tnc.tune(home)
+
+    # ---- v3.28 receiver diagnosis: say WHICH fault, in plain words (idea from Nexus by KD9TAW)
+    def radio_diag(self, now=None):
+        """List of {lvl: ok/warn/bad, text, act?} about the receive chain, newest facts only."""
+        now = time.time() if now is None else now
+        c, tnc = self.cfg, self.tnc
+        out = []
+        if not getattr(self, "running", False) or tnc is None:
+            return out
+        if c.get("tnc") == "none":
+            return [{"lvl": "warn", "text": "No radio: APRS-IS only (MENU > RADIO / TNC to add one)."}]
+        last = getattr(tnc, "last_rx", 0) or 0
+        if c.get("tnc") == "sound":
+            started = getattr(self, "started_at", now)
+            if getattr(tnc, "error", "").startswith("audio input"):
+                out.append({"lvl": "bad", "text": f"Sound card: {tnc.error}. Check the audio input device under MENU > RADIO / TNC."})
+            elif not getattr(tnc, "audio_chunks", 1) and now - started > 5:
+                out.append({"lvl": "bad", "text": "No audio arriving at all from the input device - wrong device, "
+                                                  "or the radio's USB audio is unplugged / switched off."})
+            else:
+                lvl = getattr(tnc, "audio_level", 0.0)
+                db = 20 * __import__("math").log10(max(lvl, 1e-6))
+                peak = getattr(tnc, "audio_peak", 0.0)
+                if peak >= 0.98:
+                    out.append({"lvl": "bad", "text": f"Audio from the radio is clipping (level {db:.0f} dBFS) - "
+                                                      "turn the radio's DATA output or the PC's input level down."})
+                elif lvl < 1e-4:
+                    out.append({"lvl": "warn", "text": f"Audio input is silent ({db:.0f} dBFS): the squelch is closed or "
+                                                       "the input level is at zero. On a quiet channel that is normal; "
+                                                       "packets come through when a station transmits."})
+                else:
+                    out.append({"lvl": "ok", "text": f"Audio from the radio: {db:.0f} dBFS."})
+        rn = getattr(tnc, "radio_now", None)
+        want = self._radio_target()
+        if getattr(getattr(tnc, "ptt", None), "can_tune", False):
+            if rn and want and now - rn["t"] < 120:
+                hz, mode = want
+                same_f = abs(rn["hz"] - hz) <= 500
+                same_m = tncmod.radio_mode_kind(rn["mode"]) == mode
+                if same_f and same_m:
+                    out.append({"lvl": "ok", "text": f"Radio on {rn['hz'] / 1e6:.3f} MHz {rn['mode']} - as it should be."})
+                else:
+                    what = "the right frequency in the wrong mode" if same_f else "the wrong frequency"
+                    out.append({"lvl": "bad", "act": "tune",
+                                "text": f"Radio is on {rn['hz'] / 1e6:.3f} MHz {rn['mode']} ({what}) - this station needs "
+                                        f"{hz / 1e6:.3f} MHz {mode.upper()}."})
+            elif getattr(tnc, "cat_fails", 0):
+                out.append({"lvl": "bad", "text": "Radio is not answering CAT: " + (getattr(tnc, "cat_status", "") or "")})
+        if last:
+            out.append({"lvl": "ok", "text": f"Last packet decoded {int(now - last)} s ago."})
+        elif c.get("tnc") == "sound":
+            out.append({"lvl": "warn", "text": "No packet decoded since the station turned on."})
+        return out
+
+    def _radio_target(self):
+        """(Hz, 'fm'/'usb') the main radio should be on right now, or None when something else has it."""
+        tnc = self.tnc
+        if self.iss_tuned or self.hf:
+            return None
+        if self.pics and self.pics.holds_radio():
+            try:
+                return self.pics.freq()
+            except ValueError:
+                return None
+        hz = self.qsy_hz or getattr(tnc, "tune_hz", None)
+        if not hz:
+            return None
+        return int(hz), ("usb" if afsk.is_ssb(str(self.cfg.get("modem"))) else "fm")
+
+    def diag_action(self, b):
+        if str(b.get("action")) != "tune":
+            raise ValueError("unknown action")
+        want, tnc = self._radio_target(), self.tnc
+        if not (want and tnc and hasattr(tnc, "tune")):
+            raise ValueError("nothing to tune")
+        if not tnc.tune(want[0], want[1]):
+            raise IOError(getattr(tnc, "cat_status", "") or "the radio did not take the frequency")
+        tnc.cat_next = 0
+        return f"Radio set to {want[0] / 1e6:.3f} MHz {want[1].upper()}"
+
+    def pic_state(self):
+        base = {"enabled": bool(self.cfg.get("pic_enabled")), "running": getattr(self, "running", False),
+                "freqs": [{"value": v, "mode": m, "label": l} for v, m, l in picmod.FREQS],
+                "modes": [{"value": k, "label": l} for k, l in picmod.SEND_MODES],
+                "sstv": {f"sstv{v}": [m["w"], m["h"]] for v, m in satrx.SSTV_MODES.items()},
+                "cofdm_max": picmod.cofdmtv.PAYLOAD_BYTES}
+        pc = self.pics
+        if not pc:
+            base["on"] = False
+            base["why"] = ("Pictures need the built-in sound modem (MENU > RADIO / TNC)." if self.cfg.get("tnc") != "sound"
+                           else "Switch the station ON to send and receive pictures." if not base["running"]
+                           else "Pictures are switched off.")
+            return base
+        base.update(pc.state())
+        base["on"] = True
+        return base
+
+    def pic_action(self, b):
+        pc = self.pics
+        if not pc:
+            raise ValueError(self.pic_state().get("why") or "Pictures are not running.")
+        act = str(b.get("action") or "")
+        if act == "watch":
+            on = pc.set_watch(bool(b.get("on")))
+            return "Picture watch " + ("ON - APRS on this radio waits" if on else "OFF - radio back on APRS")
+        if act == "send":
+            import base64
+            try:
+                data = base64.b64decode(str(b.get("data") or ""), validate=True)
+            except ValueError:
+                raise ValueError("picture data is not valid")
+            key = str(b.get("mode") or self.cfg.get("pic_mode") or "cofdm8")
+            secs = pc.send(key, data, self.cfg.get("call", ""))
+            return f"Sending picture ({key}), about {secs:.0f} s on air"
+        raise ValueError("unknown picture action")
+
     def _hf_tune(self, khz):
         tnc = self.tnc
         return bool(tnc and tnc.tune(int(round(float(khz) * 1000)), "usb"))
@@ -1802,7 +1987,10 @@ class Station:
 
     def _hf_holds_radio(self):
         """HF calling owns the radio while it scans, or when the main modem is not an HF data modem:
-        APRS beacons / RF alerts wait (APRS-IS keeps working)."""
+        APRS beacons / RF alerts wait (APRS-IS keeps working). v3.28: so does a picture watch or picture send."""
+        pics = getattr(self, "pics", None)
+        if pics and pics.holds_radio():
+            return True
         hf = self.hf
         return bool(hf) and (hf.scan_on or self.cfg.get("modem") not in ("robust", "robust_dx", "300"))
 
@@ -3278,6 +3466,8 @@ class Station:
                 {**t, "open": t["name"] in self.dx_open, "evidence": self.dx_open.get(t["name"], {}).get("evidence")}
                 for t in self.dx_targets()]} if c.get("dx_enabled") else None,
             "iss": self.iss_state() if c.get("iss_enabled") else None,
+            "pics": self.pic_state() if c.get("pic_enabled") else None,
+            "diag": self.radio_diag(),
             "rx": self.rx_state() if c.get("iss_enabled") else None,
             "links": ([{"link": l, **v} for l, v in sorted(self.linkctl.links.items())] if self.linkctl else []),
             "link2": None if not self.tnc2 else {"kind": self.tnc2.kind, "error": self.tnc2.error,
@@ -3318,6 +3508,7 @@ provided this notice is kept. The software is provided "as is", without warranty
 <tr><td>NumPy</td><td>BSD 3-Clause</td></tr>
 <tr><td>python-sounddevice / PortAudio</td><td>MIT</td></tr>
 <tr><td>pySerial</td><td>BSD 3-Clause</td></tr>
+<tr><td>COFDMTV modem (Python port of Shredpix / Assempix by Ahmet Inan, aicodix GmbH)</td><td>0BSD</td></tr>
 <!--TW:COM-NOTICE-->
 <tr><td>certifi</td><td>Mozilla Public License 2.0</td></tr>
 <tr><td>Leaflet (map)</td><td>BSD 2-Clause</td></tr>
@@ -3559,6 +3750,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(STATION.hf_state())
         elif path == "/api/freqs":
             self._json([{"value": v, "label": l} for v, l in tncmod.APRS_FREQS])
+        elif path == "/api/pics":
+            self._json(STATION.pic_state())
         elif path == "/api/rx":
             self._json({"items": satrx.gallery(RX_DIR) if os.path.isdir(RX_DIR) else []})
         elif path == "/api/rx/file":
@@ -3732,6 +3925,18 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, IOError) as e:
                 return self._json({"ok": False, "errors": [str(e)]})
             return self._json({"ok": True, "msg": msg, "hf": STATION.hf_state()})
+        elif path == "/api/diag":
+            try:
+                msg = STATION.diag_action(self._body())
+            except (ValueError, IOError) as e:
+                return self._json({"ok": False, "errors": [str(e)]})
+            return self._json({"ok": True, "msg": msg})
+        elif path == "/api/pics":
+            try:
+                msg = STATION.pic_action(self._body())
+            except (ValueError, IOError) as e:
+                return self._json({"ok": False, "errors": [str(e)]})
+            return self._json({"ok": True, "msg": msg, "pics": STATION.pic_state()})
         elif path in ("/api/file/send", "/api/ics/send", "/api/pat/send", "/api/pat/connect", "/api/pat/abort"):
             d = self._body()
             try:

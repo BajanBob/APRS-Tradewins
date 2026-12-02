@@ -132,9 +132,14 @@ BLACK, WHITE, SYNC = 1500.0, 2300.0, 1200.0
 SSTV_MODES = {
     95: {"name": "PD120", "w": 640, "h": 496, "pd": 121.6},
     96: {"name": "PD180", "w": 640, "h": 496, "pd": 183.04},
-    44: {"name": "Martin M1", "w": 320, "h": 256, "rgb": 146.432, "sync": 4.862, "sep": 0.572},
-    60: {"name": "Scottie S1", "w": 320, "h": 256, "rgb": 138.24, "sync": 9.0, "sep": 1.5},
-    8: {"name": "Robot 36", "w": 320, "h": 240},
+    93: {"name": "PD50", "w": 320, "h": 256, "pd": 91.52},          # v3.28
+    99: {"name": "PD90", "w": 320, "h": 256, "pd": 170.24},
+    44: {"name": "Martin M1", "w": 320, "h": 256, "rgb": 146.432, "sync": 4.862, "sep": 0.572, "fam": "martin"},
+    40: {"name": "Martin M2", "w": 320, "h": 256, "rgb": 73.216, "sync": 4.862, "sep": 0.572, "fam": "martin"},
+    60: {"name": "Scottie S1", "w": 320, "h": 256, "rgb": 138.24, "sync": 9.0, "sep": 1.5, "fam": "scottie"},
+    56: {"name": "Scottie S2", "w": 320, "h": 256, "rgb": 88.064, "sync": 9.0, "sep": 1.5, "fam": "scottie"},
+    76: {"name": "Scottie DX", "w": 320, "h": 256, "rgb": 345.6, "sync": 9.0, "sep": 1.5, "fam": "scottie"},
+    8: {"name": "Robot 36", "w": 320, "h": 240, "fam": "robot"},
 }
 SSTV_BY_NAME = {v["name"]: k for k, v in SSTV_MODES.items()}
 
@@ -146,11 +151,11 @@ def _line_plan(vis):
         d = m["pd"]
         return [("sync", 20.0, SYNC), ("porch", 2.08, BLACK), ("Y", d, None), ("R-Y", d, None),
                 ("B-Y", d, None), ("Y2", d, None)]
-    if m["name"] == "Martin M1":
+    if m.get("fam") == "martin":
         s, p, d = m["sync"], m["sep"], m["rgb"]
         return [("sync", s, SYNC), ("porch", p, BLACK), ("G", d, None), ("sep", p, BLACK), ("B", d, None),
                 ("sep", p, BLACK), ("R", d, None), ("sep", p, BLACK)]
-    if m["name"] == "Scottie S1":
+    if m.get("fam") == "scottie":
         p, d = m["sep"], m["rgb"]
         return [("sep", p, BLACK), ("G", d, None), ("sep", p, BLACK), ("B", d, None), ("sync", m["sync"], SYNC),
                 ("porch", p, BLACK), ("R", d, None)]
@@ -162,6 +167,12 @@ def _line_plan(vis):
 def _lines(vis):
     m = SSTV_MODES[vis]
     return m["h"] // 2 if "pd" in m else m["h"]
+
+
+def sstv_seconds(vis):
+    """On-air time of an SSTV picture (VIS header included)."""
+    m = SSTV_MODES[vis]
+    return (910 + _lines(vis) * sum(ms for _, ms, _ in _line_plan(vis)) + (9.0 if m.get("fam") == "scottie" else 0)) / 1000.0
 
 
 def _sync_offset_ms(vis):
@@ -220,7 +231,7 @@ def sstv_encode(rgb, vis=95, rate=48000):
             idx = np.minimum((np.arange(n) * len(px) // max(n, 1)), len(px) - 1)
             freq.append(lvl(px[idx]))
         pos[0] = end
-    if m["name"] == "Scottie S1":
+    if m.get("fam") == "scottie":
         seg(SYNC, 9.0)                                    # Scottie's starting sync
     for li in range(_lines(vis)):
         for kind, ms, f in plan:
@@ -229,7 +240,7 @@ def sstv_encode(rgb, vis=95, rate=48000):
             elif "pd" in m:
                 r0, r1 = 2 * li, 2 * li + 1
                 seg({"Y": y[r0], "R-Y": (cr[r0] + cr[r1]) / 2, "B-Y": (cb[r0] + cb[r1]) / 2, "Y2": y[r1]}[kind], ms)
-            elif m["name"] == "Robot 36":
+            elif m.get("fam") == "robot":
                 even = li % 2 == 0
                 if kind == "Y":
                     seg(y[li], ms)
@@ -329,7 +340,7 @@ def sstv_decode(audio, rate=48000):
         line_ms = sum(ms for _, ms, _ in plan)
         w, h = m["w"], m["h"]
         chans = {}
-        t = start_ms + (9.0 if m["name"] == "Scottie S1" else 0.0)
+        t = start_ms + (9.0 if m.get("fam") == "scottie" else 0.0)
         sync_off = _sync_offset_ms(vis)
         sync_ms = next(ms for kind, ms, _ in plan if kind == "sync")
         img_rows = []
@@ -361,7 +372,7 @@ def sstv_decode(audio, rate=48000):
                 pos += ms
             if "pd" in m:
                 img_rows.append(("pd", seg_vals))
-            elif m["name"] == "Robot 36":
+            elif m.get("fam") == "robot":
                 img_rows.append(("robot", seg_vals))
             else:
                 img_rows.append(("rgb", seg_vals))
@@ -378,7 +389,7 @@ def sstv_decode(audio, rate=48000):
                 CR[2 * li] = CR[2 * li + 1] = v["R-Y"]
                 CB[2 * li] = CB[2 * li + 1] = v["B-Y"]
             rgb = _from_ycc(Y, CR, CB)
-        elif m["name"] == "Robot 36":
+        elif m.get("fam") == "robot":
             Y = np.zeros((h, w))
             CR = np.full((h, w), 128.0)
             CB = np.full((h, w), 128.0)

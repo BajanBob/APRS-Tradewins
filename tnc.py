@@ -320,6 +320,23 @@ class CivPTT(_CatSerialPTT):
         if st.get("data"):
             self._ask([0x1A, 0x06] + st["data"])
 
+    # ---- v3.29 RF bridge: radios with MAIN and SUB receivers (IC-9100, IC-9700, IC-910H)
+    has_sub = True
+
+    def tune_sub(self, hz, mode="usb"):
+        """Put the SUB receiver on hz in USB-D / FM-D, then hand the controls back to MAIN."""
+        if self._ask([0x07, 0xD1]) != b"\xFB":             # select SUB band
+            raise IOError("radio has no SUB receiver, or did not accept the SUB band command")
+        try:
+            self.tune(hz, mode)
+        finally:
+            self._ask([0x07, 0xD0])                          # back to MAIN
+
+    def swap_bands(self):
+        """Exchange MAIN and SUB (the radio transmits on MAIN): used to send one packet on the other band."""
+        if self._ask([0x07, 0xB0]) != b"\xFB":
+            raise IOError("radio did not exchange MAIN and SUB")
+
 
 class YaesuCatPTT(_CatSerialPTT):
     """Yaesu text CAT: PTT (TX1; / TX0;), frequency (FA) and mode (MD) -
@@ -584,6 +601,7 @@ class SoundModemTNC(BaseTNC):
         self.busy_hold = busy_hold
         self.audio_level = 0.0
         self.audio_taps = []       # v3.16 satellite receivers: callables given each block of received audio
+        self.sub_taps = []         # v3.29 RF bridge: callables given the RIGHT channel (the radio's SUB receiver)
         self.noise_floor = None    # quietest recent audio level: the reference for carrier sense
         self.audio_peak = 0.0      # v3.28 loudest sample in the last second (clipping check)
         self.audio_chunks = 0      # blocks of audio received (0 = the input device sends nothing)
@@ -681,6 +699,11 @@ class SoundModemTNC(BaseTNC):
         else:
             self.txq.put(("audio", audio, min(float(max_s), HF_MAX_S)))
 
+    def send_other_band(self, audio, max_s=30.0):
+        """v3.29 RF bridge: send ready-made audio on the radio's SUB band (MAIN and SUB are exchanged for the
+        transmission and exchanged back). Same listen-first, airtime limit, PTT and watchdog as a packet."""
+        self.txq.put(("audio", audio, min(float(max_s), HF_MAX_S), False, "swap"))
+
     def radio_check(self, now=None):
         """v3.28: read the radio's frequency and mode back over CAT (at most every 30 s). If the radio stopped
         answering, back off (30 s, 60 s, ... up to 5 min) and, when it answers again, put it back on the
@@ -721,16 +744,26 @@ class SoundModemTNC(BaseTNC):
         import sounddevice as sd
         q = queue.Queue()
 
+        stereo = bool(self.sub_taps)
+
         def cb(indata, frames, t, st):
-            q.put(indata[:, 0].copy())
+            q.put(indata.copy() if stereo else indata[:, 0].copy())
         try:
-            with sd.InputStream(device=self.in_dev, channels=1, samplerate=self.rate,
+            with sd.InputStream(device=self.in_dev, channels=2 if stereo else 1, samplerate=self.rate,
                                 blocksize=self.rate // 10, dtype="float32", callback=cb):
                 while not self._stop.is_set():
                     try:
                         chunk = q.get(timeout=0.5)
                     except queue.Empty:
                         continue
+                    if stereo:                         # v3.29: left = MAIN (this modem), right = SUB (RF bridge)
+                        sub_chunk, chunk = chunk[:, 1], chunk[:, 0]
+                        if not self.tx_active:
+                            for tap in list(self.sub_taps):
+                                try:
+                                    tap(sub_chunk)
+                                except Exception:
+                                    pass
                     self.audio_level = float((chunk ** 2).mean() ** 0.5)
                     self.audio_peak = float(abs(chunk).max()) if len(chunk) else 0.0
                     self.audio_chunks += 1
@@ -773,8 +806,9 @@ class SoundModemTNC(BaseTNC):
             if self.channel_busy():
                 self.txq.put(frame)
                 continue
-            raw = isinstance(frame, tuple) and len(frame) in (3, 4) and frame[0] == "audio"
-            pic = raw and len(frame) == 4 and frame[3]
+            raw = isinstance(frame, tuple) and len(frame) in (3, 4, 5) and frame[0] == "audio"
+            pic = raw and len(frame) >= 4 and frame[3]
+            swap = raw and len(frame) == 5 and frame[4] == "swap"
             try:
                 if raw:                      # HF Selcall / ALE waveform, already made at self.rate
                     np = afsk.np
@@ -805,8 +839,14 @@ class SoundModemTNC(BaseTNC):
                     break
                 self.error = ""
             watchdog = threading.Timer(limit + 2, self._watchdog)   # force PTT off if playback hangs
+            swapped = False
             try:
                 self.tx_active = True
+                if swap:
+                    with self.cat_lock:
+                        self.ptt.swap_bands()
+                    swapped = True
+                    time.sleep(0.15)
                 watchdog.start()
                 self.ptt.key(True)
                 if not pic:
@@ -822,6 +862,13 @@ class SoundModemTNC(BaseTNC):
                 try:
                     self.ptt.key(False)
                 finally:
+                    if swapped:
+                        try:
+                            time.sleep(0.1)
+                            with self.cat_lock:
+                                self.ptt.swap_bands()
+                        except Exception as e:
+                            self.error = f"RF bridge: could not exchange MAIN and SUB back - {e}"
                     self.tx_active = False
             time.sleep(0.5)
 

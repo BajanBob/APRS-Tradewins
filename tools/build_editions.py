@@ -32,7 +32,8 @@ CORE = ["app.py", "afsk.py", "digi.py", "dxmode.py", "fx25.py", "hfcall.py", "is
         "test_modem.py", "install_linux.sh", "README.md", "LICENSE",
         "translate.py", "osint.py", "i18n/es.json", "i18n/pt.json",                  # v3.23 languages + chat translation
         "twfile.py", "icsforms.py", "patlink.py", "fastmodem.py",                     # v3.26-3.27 (were missing from the zips)
-        "cofdmtv.py", "pictures.py"]                                                 # v3.28 pictures
+        "cofdmtv.py", "pictures.py",                                                 # v3.28 pictures
+        "rfbridge.py", "emcomm.py"]                                                  # v3.29 RF bridge + EmComm desk
 ANDROID = ["android_main.py", "buildozer.spec"]
 CRYPTO_MARKS = (b"AESGCM", b"from cryptography", b"import cryptography")
 

@@ -103,6 +103,25 @@ licence profiles by grid square, with the research behind each item: [docs/ROADM
 - v3.22's face plate had a JavaScript error (an apostrophe in the new Gale help text), so its buttons and panels
   did not work. Fixed, and the test suite now checks that the face plate's JavaScript parses. Use 3.22.1 for testing.
 
+## What's new in 3.29: EmComm - when the internet is down
+
+- **EmComm desk** - people without a radio send messages through this station over its Wi-Fi / local network,
+  no internet needed. The operator presses NEW DESK PASS for each helper (shelter, clinic, volunteer); the helper
+  opens `http://<station address>:8074/emcomm` on any phone and can send a message, a position or an SOS to a
+  callsign, and sees the replies. Every message waits for the operator's APPROVE (the licensed operator is
+  responsible for what is sent), then goes through the normal Tradewind chat with acks and resends. The desk
+  runs on its own port and serves only the desk pages - the face plate stays on the station computer.
+  Amateur edition: plain text under the station's callsign, said clearly on the desk page. Tradewind
+  Commander on a licensed channel: through its encrypted link.
+- **RF bridge (HF <-> VHF)** - one radio with MAIN and SUB receivers (IC-9100, IC-9700, IC-910H): MAIN stays on
+  VHF APRS, SUB listens on HF APRS (default 10.1476 MHz, 300 baud, or Tradewind Robust). Packets heard on HF are
+  repeated once on VHF, marked with this station's call; only messages for stations heard on HF (and your own
+  position) go up to HF, within an hourly limit. The radio transmits on MAIN only, so for an HF packet MAIN and
+  SUB are exchanged by CI-V for the transmission. Needs the radio's USB audio in 2-channel (stereo) mode: MAIN
+  left, SUB right. Never internet traffic, duplicates or already-bridged packets. Check your licence conditions
+  for unattended / automatic HF operation.
+- **Internet down** is shown on the face plate and on the desk while the station is on.
+
 ## What's new in 3.28: pictures by radio (COFDMTV and SSTV), receiver check, radio recovery
 
 - **COFDMTV pictures** - send and receive pictures in the format of the Shredpix / Assempix apps (aicodix).

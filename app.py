@@ -40,6 +40,8 @@ import twfile
 import icsforms
 import patlink
 import pictures as picmod
+import rfbridge
+import emcomm
 import osint as osintmod
 import vhf_prop_aprs as eng
 import wx
@@ -54,7 +56,7 @@ except ImportError:
 EDITION = commander.EDITION if commander else "amateur"
 
 APP_NAME = "Tradewind"
-APP_VERSION = "3.28"
+APP_VERSION = "3.29"
 APP_TITLE = commander.TITLE if commander else APP_NAME
 # When packaged as an .exe (PyInstaller) bundled files live in sys._MEIPASS
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -457,6 +459,10 @@ DEFAULTS = {
     # v3.18 HF Calling: CCIR-493 style selcall (beacon / revertive LQA, page, GPS, emergency), 2G ALE, ARINC SELCAL rx
     "pic_enabled": True, "pic_freq": "14.233", "pic_radio_mode": "", "pic_mode": "cofdm8",   # v3.28 pictures
     "pic_carrier": 0, "pic_manual": False,
+    # v3.29 RF bridge (HF <-> VHF APRS on one radio with MAIN + SUB) and EmComm desk
+    "bridge_enabled": False, "bridge_hf_freq": rfbridge.HF_DEFAULT_MHZ, "bridge_hf_modem": "300",
+    "bridge_hf_per_hour": 20, "bridge_own_pos": True,
+    "emcomm_enabled": False, "emcomm_approve": True, "emcomm_per_hour": 10, "emcomm_port": 8074,
     "hf_enabled": False, "hf_ids": "", "hf_ale_addrs": "", "hf_channels": "", "hf_scan": False,
     "hf_dwell": 1.0, "hf_far_scans": False, "hf_revertive": True, "hf_ale_respond": True,
     "hf_selcal": False, "hf_selcall_tones": "lm", "hf_call_format": "ccir", "hf_ccir_dots_s": 6.0, "hf_cw_id": True, "hf_far_channels": 0, "hf_capture": True, "hf_sound_min": 0, "hf_ale_variant": "", "hf_preamble_s": 0,
@@ -852,6 +858,17 @@ def validate(cfg):
             errs.append("ISS path: " + check_path(cfg.get("iss_path")).removeprefix("RF path: "))
     if cfg.get("hf_enabled") and not no_radio:
         errs += hf_validate(cfg)
+    if cfg.get("bridge_enabled") and not no_radio:
+        if cfg.get("tnc") != "sound" or cfg.get("ptt") != "CIV":
+            errs.append("RF bridge: needs the built-in sound modem and an Icom radio with MAIN and SUB on CI-V "
+                        "(IC-9100, IC-9700, IC-910H) - MENU > RADIO / TNC.")
+        elif str(cfg.get("modem") or "1200") != "1200":
+            errs.append("RF bridge: the main modem must be 1200 baud (VHF APRS on MAIN).")
+        hz, why = rfbridge.check_hf(cfg.get("bridge_hf_freq") or rfbridge.HF_DEFAULT_MHZ)
+        if not hz:
+            errs.append(why + ".")
+        if str(cfg.get("bridge_hf_modem")) not in ("300", "robust"):
+            errs.append("RF bridge: HF modem must be 300 baud or Tradewind Robust.")
     if cfg.get("pic_enabled") and cfg.get("tnc") == "sound":
         hz, why = picmod.check_freq(cfg.get("pic_freq") or "14.233")
         if not hz:
@@ -1000,6 +1017,8 @@ class Station:
         self.pat = patlink.Pat()      # v3.26 bridge to Pat (Winlink client) running on this computer
         self.hf = None                # v3.18 HFCenter (HF selcall / ALE) while HF Calling is on
         self.pics = None              # v3.28 PictureCenter (COFDMTV + SSTV) while the station is on
+        self.bridge = None            # v3.29 rfbridge.Bridge (HF <-> VHF) while the station is on
+        self.desk = emcomm.Desk(os.path.join(CONF_DIR, "emcomm.json"))   # v3.29 EmComm desk
         self.mail_count = {}          # gateway: (callsign, date) -> emails sent today
         self.mail_next_poll = 0
         self.mail_error = ""
@@ -1035,11 +1054,14 @@ class Station:
             c["call"] = c["call"].upper().strip()
             self._stop.clear()
             self.tnc = tncmod.make_tnc(c)
+            self._bridge_prepare(c)
             try:
                 self.tnc.start(self.on_rf_packet)
             except Exception as e:
                 self.tnc = None
+                self.bridge = None
                 return [f"Could not start TNC: {e}"]
+            self._bridge_start(c)
             self.tnc2, self.linkctl = None, None
             if c.get("link2_enabled"):
                 try:
@@ -1139,6 +1161,9 @@ class Station:
             self._wake.set()
             self._hf_stop()
             self._pic_stop()
+            if self.bridge:
+                self.bridge.stop()
+                self.bridge = None
             for x in (self.tnc, self.isc, self.tnc2, self.kiss_srv):
                 try:
                     x and x.stop()
@@ -1558,6 +1583,8 @@ class Station:
             try:
                 self._tx_tnc().send(call, eng.TOCALL, path, info)
                 sent.append("RF")
+                if self.bridge:
+                    self.bridge.heard_on_vhf(f"{call}>{eng.TOCALL}:{info}", own=True)
             except Exception as e:
                 self.add_log("ERR", f"RF send: {e}")
         if net and self.isc:
@@ -1815,6 +1842,149 @@ class Station:
             self.tnc.audio_taps.remove(hf.feed)
         except (AttributeError, ValueError):
             pass
+
+    # ---- v3.29 RF bridge: HF <-> VHF APRS on one radio (MAIN = VHF APRS, SUB = HF APRS)
+    def _bridge_prepare(self, c):
+        self.bridge = None
+        if not c.get("bridge_enabled") or self.commercial or not hasattr(self.tnc, "sub_taps"):
+            return
+        b = rfbridge.Bridge(c["call"], c.get("bridge_hf_modem") or "300", rate=getattr(self.tnc, "rate", 48000),
+                            hf_per_hour=int(c.get("bridge_hf_per_hour") or 20),
+                            to_vhf=self._bridge_to_vhf, to_hf=self._bridge_to_hf,
+                            log=lambda text: self.add_log("ERR", text), own_position=bool(c.get("bridge_own_pos", True)))
+        b.on_line = None
+        self.tnc.sub_taps.append(b.feed)
+        self.bridge = b
+
+    def _bridge_start(self, c):
+        b = self.bridge
+        if not b:
+            return
+        hz, _ = rfbridge.check_hf(c.get("bridge_hf_freq") or rfbridge.HF_DEFAULT_MHZ)
+        orig = b.heard_on_hf
+
+        def heard(line):              # log and remember HF stations, then let the bridge decide
+            self.add_log("RX", f"[HF] {line}")
+            try:
+                self._heard_add(line)
+                if self.chat:
+                    self.chat.on_heard(line.split(">", 1)[0].rstrip("*"))
+            except Exception:
+                pass
+            return orig(line)
+        b.heard_on_hf = heard
+        try:
+            with self.tnc.cat_lock:
+                self.tnc.ptt.tune_sub(hz, "usb")
+            self.add_log("SYS", f"RF bridge: SUB receiver on {hz / 1e6:.4f} MHz USB-D (HF APRS), MAIN on VHF APRS")
+        except Exception as e:
+            self.add_log("ERR", f"RF bridge: could not set the SUB receiver ({e}) - set SUB to "
+                                f"{hz / 1e6:.4f} MHz USB-D on the radio by hand")
+        b.start()
+
+    def _bridge_to_vhf(self, src, dst, path, info):
+        try:
+            self._tx_tnc().send(src, dst, path, info)
+            self.add_log("TX", f"[RF bridge HF>VHF] {src}>{dst},{','.join(path)}:{info}")
+        except Exception as e:
+            self.add_log("ERR", f"RF bridge (to VHF): {e}")
+
+    def _bridge_to_hf(self, src, dst, path, info):
+        tnc, b = self.tnc, self.bridge
+        try:
+            if b and b.hf_modem == "robust":
+                audio = afsk.robust_modulate(f"{src}>{','.join([dst] + path)}:{info}".encode("latin-1", "replace"),
+                                             tnc.rate, 0.5, lead_ms=50, modem="robust")
+            else:
+                audio = afsk.modulate(afsk.encode_ax25(src, dst, path, info), tnc.rate, tnc.txdelay, tnc.txtail,
+                                      0.5, "300")
+            tnc.send_other_band(audio, max_s=60)
+            self.add_log("TX", f"[RF bridge VHF>HF] {src}>{dst},{','.join(path)}:{info}")
+        except Exception as e:
+            self.add_log("ERR", f"RF bridge (to HF): {e}")
+
+    # ---- v3.29 EmComm desk
+    def internet_ok(self):
+        """True / False while the station is on (APRS-IS reachable or not); None while it is off."""
+        if not getattr(self, "running", False):
+            return None
+        isc = self.isc
+        return bool(isc and getattr(isc, "verified", False))
+
+    def desk_op_state(self):
+        st = self.desk.op_state()
+        st["open"] = bool(self.cfg.get("emcomm_enabled"))
+        st["approve"] = bool(self.cfg.get("emcomm_approve", True))
+        st["internet"] = self.internet_ok()
+        st["url"] = f"http://{lan_address()}:{DESK_SRV['port']}/emcomm" if DESK_SRV.get("srv") else None
+        st["error"] = DESK_SRV.get("error") or ""
+        return st
+
+    def desk_send(self, x):
+        """Put one desk message on the air (through the chat: routing, acks and resends as usual)."""
+        if not (self.running and self.chat):
+            self.desk.set_status(x["id"], "approved", "waiting for the station to be ON")
+            return False
+        try:
+            self.chat.send(x["to"], emcomm.Desk.air_text(x))
+        except ValueError as e:
+            self.desk.set_status(x["id"], "declined", str(e))
+            return False
+        self.desk.set_status(x["id"], "sent")
+        self.add_log("SYS", f"EmComm desk: {x['name']} -> {x['to']} sent ({x['kind']})")
+        return True
+
+    def desk_action(self, b):
+        act = str(b.get("action") or "")
+        if act == "pass":
+            code = self.desk.new_pass(b.get("name"))
+            return {"msg": f"Desk pass for {emcomm.clean_name(b.get('name'))}: {code}", "code": code}
+        if act == "revoke":
+            self.desk.revoke(b.get("code"))
+            return {"msg": "Desk pass cancelled"}
+        if act in ("approve", "decline"):
+            try:
+                iid = int(b.get("id"))
+            except (TypeError, ValueError):
+                raise ValueError("unknown message")
+            x = self.desk.item(iid)
+            if not x or x["status"] not in ("waiting", "approved"):
+                raise ValueError("that message is no longer waiting")
+            if act == "decline":
+                self.desk.set_status(iid, "declined", str(b.get("why") or "declined by the operator")[:60])
+                return {"msg": "Declined"}
+            ok = self.desk_send(x)
+            return {"msg": "Sent by radio" if ok else "Approved - it goes when the station is ON"}
+        raise ValueError("unknown desk action")
+
+    def desk_guest(self, b, client_ip):
+        if not self.cfg.get("emcomm_enabled"):
+            raise PermissionError("The EmComm desk is closed on this station.")
+        act, code = str(b.get("action") or ""), str(b.get("code") or "")
+        if act == "send":
+            x = self.desk.submit(code, b.get("to"), b.get("text"), str(b.get("kind") or "msg"), b.get("lat"), b.get("lon"),
+                                 per_hour=int(self.cfg.get("emcomm_per_hour") or 10),
+                                 approve=bool(self.cfg.get("emcomm_approve", True)))
+            self.add_log("SYS", f"EmComm desk: {x['kind'].upper()} from {x['name']} ({client_ip}) for {x['to']}" +
+                         (" - waiting for APPROVE" if x["status"] == "waiting" else ""))
+            if x["status"] == "approved":
+                self.desk_send(x)
+        return self.desk.guest_view(code, replies_for=self._desk_replies)
+
+    def _desk_replies(self, call):
+        chat = self.chat
+        if not chat:
+            return []
+        p = chat.peers.get(tncmod.norm_call(call))
+        return [m for m in (p or {}).get("messages", []) if m.get("dir") == "in"] if p else []
+
+    def bridge_state(self):
+        b = self.bridge
+        if not b:
+            return None
+        st = b.state()
+        st["hf_freq"] = self.cfg.get("bridge_hf_freq")
+        return st
 
     # ---- v3.28 pictures by radio (COFDMTV + SSTV)
     def _pic_start(self, c):
@@ -3378,6 +3548,11 @@ class Station:
                 self.add_log("ERR", f"file transfer: {e}")
             return          # never digipeated or gated; not an APRS message
         self._digipeat(line, link)
+        if self.bridge and link == "A":
+            try:
+                self.bridge.heard_on_vhf(line)
+            except Exception as e:
+                self.add_log("ERR", f"RF bridge: {e}")
         inner = line.partition(":")[2]
         if inner.startswith("}") and ">" in inner.split(":", 1)[0]:
             line_for_chat = inner[1:]                  # gated from the internet by an iGate: unwrap
@@ -3467,6 +3642,8 @@ class Station:
                 for t in self.dx_targets()]} if c.get("dx_enabled") else None,
             "iss": self.iss_state() if c.get("iss_enabled") else None,
             "pics": self.pic_state() if c.get("pic_enabled") else None,
+            "bridge": self.bridge_state(),
+            "desk": self.desk_op_state() if c.get("emcomm_enabled") else None,
             "diag": self.radio_diag(),
             "rx": self.rx_state() if c.get("iss_enabled") else None,
             "links": ([{"link": l, **v} for l, v in sorted(self.linkctl.links.items())] if self.linkctl else []),
@@ -3645,6 +3822,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._bytes(f.read(), "image/png", "public, max-age=86400")
             except OSError:
                 return self._json({"error": "no icon"}, 404)
+        if path == "/emcomm":                 # v3.29 EmComm desk: helpers on the LAN, no station PIN
+            return self._html(emcomm.GUEST_PAGE)
+        if path == "/api/desk/info":
+            return self._json({"call": STATION.cfg.get("call", ""), "open": bool(STATION.cfg.get("emcomm_enabled")),
+                               "encrypted": bool(STATION.commercial)})
         if not self._authed():
             if path in ("/", "/index.html"):
                 return self._html(LOGIN_PAGE if STATION.cfg.get("pin_hash") else NO_PIN_PAGE, 401)
@@ -3785,6 +3967,14 @@ class Handler(BaseHTTPRequestHandler):
         if origin and origin.split("://", 1)[-1] != host:
             return self._json({"error": "cross-origin request refused"}, 403)
         path = self.path.split("?")[0]
+        if path == "/api/desk/guest":            # v3.29 EmComm desk helpers (desk pass, not the station PIN)
+            try:
+                view = STATION.desk_guest(self._body(), self.client_address[0])
+            except PermissionError as e:
+                return self._json({"ok": False, "auth": True, "errors": [str(e)]})
+            except ValueError as e:
+                return self._json({"ok": False, "errors": [str(e)]})
+            return self._json({"ok": True, "view": view, "internet": STATION.internet_ok()})
         if path == "/api/login":
             now = time.time()
             while LOGIN_FAILS and now - LOGIN_FAILS[0] > 300:
@@ -3826,6 +4016,7 @@ class Handler(BaseHTTPRequestHandler):
                                "lock": bool(STATION.cfg.get("lock_settings"))})
         if path == "/api/config":
             errs = STATION.update_config(self._body())
+            ensure_desk_server()
             self._json({"ok": True, "errors": errs})
         elif path == "/api/start":
             errs = STATION.start()
@@ -3925,6 +4116,13 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, IOError) as e:
                 return self._json({"ok": False, "errors": [str(e)]})
             return self._json({"ok": True, "msg": msg, "hf": STATION.hf_state()})
+        elif path == "/api/desk":
+            try:
+                r = STATION.desk_action(self._body())
+            except ValueError as e:
+                return self._json({"ok": False, "errors": [str(e)]})
+            r.update(ok=True, desk=STATION.desk_op_state())
+            return self._json(r)
         elif path == "/api/diag":
             try:
                 msg = STATION.diag_action(self._body())
@@ -4072,6 +4270,7 @@ def main():
     print()
     if a.host not in ("127.0.0.1", "localhost"):
         print("Other devices on your network need the station PIN (set it under MENU > STATION).")
+    ensure_desk_server()
     if a.autostart:
         errs = STATION.start()
         if errs:
@@ -4084,6 +4283,67 @@ def main():
         pass
     finally:
         STATION.stop()
+
+
+class DeskHandler(Handler):
+    """v3.29: the EmComm desk on the local network (its own port, every address) - the desk pages and
+    nothing else, so the face plate itself stays on this computer only."""
+    DESK = ("/emcomm", "/api/desk/info", "/api/desk/guest", "/icon.png")
+
+    def do_GET(self):
+        if self.path.split("?")[0] == "/":
+            self.send_response(302)
+            self.send_header("Location", "/emcomm")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path.split("?")[0] not in self.DESK:
+            return self._json({"error": "only the EmComm desk is on this port"}, 404)
+        return Handler.do_GET(self)
+
+    def do_POST(self):
+        if self.path.split("?")[0] not in self.DESK:
+            return self._json({"error": "only the EmComm desk is on this port"}, 404)
+        return Handler.do_POST(self)
+
+
+DESK_SRV = {"srv": None, "port": None, "error": ""}
+
+
+def ensure_desk_server():
+    """Open (or close) the desk port to match the settings. Called at start and after settings are saved."""
+    want = bool(STATION.cfg.get("emcomm_enabled"))
+    try:
+        port = int(STATION.cfg.get("emcomm_port") or 8074)
+    except (TypeError, ValueError):
+        port = 8074
+    cur = DESK_SRV["srv"]
+    if cur and (not want or DESK_SRV["port"] != port):
+        threading.Thread(target=cur.shutdown, daemon=True).start()
+        DESK_SRV.update(srv=None, port=None)
+    if want and not DESK_SRV["srv"]:
+        try:
+            srv = ThreadingHTTPServer(("0.0.0.0", port), DeskHandler)
+        except OSError as e:
+            DESK_SRV["error"] = f"EmComm desk could not open port {port}: {e}"
+            STATION.add_log("ERR", DESK_SRV["error"])
+            return
+        DESK_SRV.update(srv=srv, port=port, error="")
+        threading.Thread(target=srv.serve_forever, daemon=True, name="emcomm-desk").start()
+        STATION.add_log("SYS", f"EmComm desk open on the local network: http://{lan_address()}:{port}/emcomm")
+
+
+def lan_address():
+    """This computer's address on the local network (best guess, no traffic sent)."""
+    import socket
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return "127.0.0.1"
 
 
 if comstation:                         # Commander: add the commercial station methods

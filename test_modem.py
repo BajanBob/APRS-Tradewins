@@ -89,6 +89,7 @@ def main():
     test_v3171()
     test_hf()
     test_v328()
+    test_v329()
     test_android_imports()
     test_faceplate_js()
     print("All self-tests passed")
@@ -2138,6 +2139,135 @@ def test_v328():
     tr.audio_peak = 1.0
     assert any("clipping" in x["text"] for x in st.radio_diag(1042.0))
     print("v3.28 ok: COFDMTV pictures (Shredpix/Assempix format), SSTV send + receive, picture frequency guard")
+
+
+class FakeIcomDual(FakeIcom):
+    """IC-9100 with MAIN and SUB: 07 D0 / D1 select the band, 07 B0 exchanges them."""
+
+    def __init__(self):
+        super().__init__(hz=144_390_000)
+        self.mode = [0x05, 0x01]
+        self.other = {"hz": 14_000_000, "mode": [0x01, 0x01], "data": [0, 0]}
+        self.sel, self.swaps = "main", 0
+
+    def _flip(self):
+        o = self.other
+        self.other = {"hz": self.hz, "mode": self.mode, "data": self.data}
+        self.hz, self.mode, self.data = o["hz"], o["mode"], o["data"]
+
+    def write(self, b):
+        cmd = b[4:-1]
+        if cmd[:1] == b"\x07":
+            self.buf += b
+            if cmd[1] == 0xB0:
+                self._flip(); self.swaps += 1
+            elif cmd[1] == 0xD1 and self.sel == "main":
+                self._flip(); self.sel = "sub"
+            elif cmd[1] == 0xD0 and self.sel == "sub":
+                self._flip(); self.sel = "main"
+            self.buf += bytes([0xFE, 0xFE, 0xE0, self.addr]) + b"\xFB\xFD"
+            return
+        super().write(b)
+
+
+def test_v329():
+    """v3.29: RF bridge (HF <-> VHF on one radio with MAIN + SUB) and the EmComm desk."""
+    import json as _json
+    import tempfile
+    import app
+    import emcomm
+    import rfbridge
+    # CI-V: SUB tuned without disturbing MAIN; MAIN/SUB exchange
+    ic = tnc.CivPTT("COMx", 9600, "7C")
+    ic.ser = FakeIcomDual()
+    ic.tune_sub(10_147_600, "usb")
+    assert ic.ser.hz == 144_390_000 and ic.ser.sel == "main", "MAIN untouched"
+    assert ic.ser.other["hz"] == 10_147_600 and ic.ser.other["mode"][0] == 0x01 and ic.ser.other["data"][0] == 1
+    ic.swap_bands()
+    assert ic.ser.hz == 10_147_600 and ic.ser.swaps == 1
+    ic.swap_bands()
+    assert ic.ser.hz == 144_390_000
+    # bridge rules
+    t = [1000.0]
+    vhf, hf = [], []
+    b = rfbridge.Bridge("8P5AB-10", now=lambda: t[0], to_vhf=lambda *p: vhf.append(p), to_hf=lambda *p: hf.append(p),
+                        hf_per_hour=3)
+    out = b.heard_on_hf("J68XY>APRS,WIDE2-1:!1400.00N/06100.00W-HF boat")
+    assert out and out[2] == ["8P5AB-10*"], out                      # repeated once on VHF, marked, no more hops
+    assert b.heard_on_hf("J68XY>APRS,WIDE2-1:!1400.00N/06100.00W-HF boat") is None        # duplicate
+    assert b.heard_on_hf("J68XY>APRS,8P5AB-10*:!1400.00N/06100.00W-x") is None             # already bridged
+    assert b.heard_on_hf("J68ZZ>APRS,TCPIP*,qAC,T2:!1400.00N/06100.00W-x") is None         # internet
+    assert b.heard_on_hf("8P5AB-9>APRS:!1300.00N/05930.00W-me") is None                    # our own
+    # VHF -> HF: only messages for stations heard on HF, and our own position
+    assert b.heard_on_vhf("8P6AA>APRS,WIDE1-1:!1306.00N/05936.00W-local") is None
+    assert b.heard_on_vhf("8P6AA>APRS,WIDE1-1::J68XY    :Are you safe?{12") is not None
+    assert b.heard_on_vhf("8P6AA>APRS,WIDE1-1::8P6BB    :local only{13") is None
+    assert b.heard_on_vhf("8P5AB-10>APTW01:!1306.00N/05936.00W-", own=True) is not None
+    assert len(hf) == 2 and len(vhf) == 1
+    b.heard_on_vhf("8P6AA>APRS::J68XY    :two{14")
+    assert b.heard_on_vhf("8P6AA>APRS::J68XY    :three{15") is None and b.count["skipped"] >= 1     # 3 an hour
+    t[0] += 3 * 3600
+    assert b.heard_on_vhf("8P6AA>APRS::J68XY    :later{16") is None                    # not heard on HF for 2 h
+    assert rfbridge.check_hf("10.1476")[0] == 10_147_600 and rfbridge.check_hf("144.39")[0] is None
+    # bridge audio reaches the transmit queue as a MAIN/SUB exchange
+    tr = tnc.SoundModemTNC(ptt=ic, modem="1200")
+    st = app.Station.__new__(app.Station)
+    st.tnc, st.bridge = tr, b
+    st.add_log = lambda *a: None
+    st._bridge_to_hf("8P6AA", "APRS", ["8P5AB-10*"], ":J68XY    :hi{1")
+    fr = tr.txq.get_nowait()
+    assert fr[0] == "audio" and fr[4] == "swap" and len(fr[1]) > 48000 * 0.5
+    # settings checks
+    base = dict(app.DEFAULTS, call="8P5AB-10", grid="GK03gc", tnc="sound", ptt="CIV", ptt_port="COM4", modem="1200",
+                bridge_enabled=True)
+    assert not [e for e in app.validate(base) if "bridge" in e.lower()]
+    assert any("Icom" in e for e in app.validate(dict(base, ptt="VOX")))
+    assert any("HF" in e for e in app.validate(dict(base, bridge_hf_freq="144.390")))
+    # EmComm desk
+    d = emcomm.Desk(os.path.join(tempfile.mkdtemp(), "emcomm.json"))
+    code = d.new_pass("Shelter 2")
+    assert len(code) == 8 and d.check("nope") is None
+    x = d.submit(code, "8p6xx", "Water needed\u2014 20 people\n now", "msg")
+    assert x["status"] == "waiting" and x["to"] == "8P6XX" and x["text"] == "Water needed- 20 people now"
+    assert emcomm.Desk.air_text(x) == "Shelter 2: Water needed- 20 people now"
+    s2 = d.submit(code, "8P6XX", "", "sos", 13.1, -59.6)
+    assert emcomm.Desk.air_text(s2) == "SOS from Shelter 2 at 13.1000,-59.6000: needs help"
+    for bad in ((code, "", "x"), (code, "not a call!", "x")):
+        try:
+            d.submit(*bad)
+            raise AssertionError("bad destination accepted")
+        except ValueError:
+            pass
+    try:
+        d.submit("WRONGPAS", "8P6XX", "x")
+        raise AssertionError("wrong pass accepted")
+    except PermissionError:
+        pass
+    d2 = emcomm.Desk(d.path)                                  # saved and loaded again
+    assert d2.item(x["id"])["text"] == x["text"] and code in d2.passes
+
+    class _Chat:
+        def __init__(self): self.sent, self.peers = [], {}
+        def send(self, call, text): self.sent.append((call, text))
+    st = app.Station.__new__(app.Station)
+    st.cfg = dict(app.DEFAULTS, emcomm_enabled=True, call="8P5AB-10")
+    st.desk, st.chat, st.running, st.isc = d, _Chat(), True, None
+    st.add_log = lambda *a: None
+    r = st.desk_action({"action": "approve", "id": x["id"]})
+    assert r["msg"] == "Sent by radio" and st.chat.sent == [("8P6XX", "Shelter 2: Water needed- 20 people now")]
+    assert d.item(x["id"])["status"] == "sent"
+    st.chat.peers["8P6XX"] = {"messages": [{"dir": "in", "text": "Truck on its way", "t": d.now() + 1}]}
+    v = st.desk_guest({"action": "view", "code": code}, "192.168.1.20")
+    assert v["replies"] and v["replies"][0]["text"] == "Truck on its way" and v["name"] == "Shelter 2"
+    st.cfg["emcomm_enabled"] = False
+    try:
+        st.desk_guest({"action": "view", "code": code}, "192.168.1.20")
+        raise AssertionError("closed desk answered")
+    except PermissionError:
+        pass
+    assert "/api/desk/guest" in app.DeskHandler.DESK and "/api/config" not in app.DeskHandler.DESK
+    assert "PLAIN TEXT" in emcomm.GUEST_PAGE and "textContent" in emcomm.GUEST_PAGE and "innerHTML" not in emcomm.GUEST_PAGE
+    print("v3.29 ok: RF bridge rules + MAIN/SUB CI-V, EmComm desk passes / approval / replies")
 
 
 if __name__ == "__main__":

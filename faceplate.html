@@ -1275,6 +1275,29 @@ details.more summary::-webkit-details-marker{display:none}
       <div id="hfc-selcal"></div>
       <div class="note">Calls are clear-text amateur signals and carry your callsign. Tradewind listens anywhere on HF but transmits only inside the amateur HF bands - your licence and band plan decide the rest. Selcall uses standard CCIR 493-4 for Barrett / Codan / Icom radios, or Gale - Tradewind's open calling mode - between Tradewind stations; ALE follows MIL-STD-188-141 2G and is meant to work with other amateur ALE stations (try it on air first). Codan / Barrett OEM formats and encrypted calls are not included.</div>
     </details>
+    <details class="heard" id="ec-box">
+      <summary>EMCOMM - RF BRIDGE &amp; DESK <span id="ec-n"></span></summary>
+      <div class="note" id="ec-net" style="margin-top:8px"></div>
+      <div class="note" style="margin-top:8px"><b>EMCOMM DESK</b> - people without a radio send messages through this station over the local Wi-Fi when the internet is down.</div>
+      <label class="chk" style="margin:6px 0"><input type="checkbox" data-k="emcomm_enabled"> Open the EmComm desk on the local network</label>
+      <label class="chk" style="margin:6px 0"><input type="checkbox" data-k="emcomm_approve"> I approve each message before it goes on the air (recommended - you are responsible for what is sent)</label>
+      <div class="more-row"><label>Messages per hour per pass<input class="inset" data-k="emcomm_per_hour" data-num type="number" min="1" max="60" style="width:5em"></label>
+        <label>Desk port<input class="inset" data-k="emcomm_port" data-num type="number" min="1024" max="65535" style="width:6em"></label></div>
+      <div class="note" id="ec-url"></div>
+      <div class="more-row"><label>Helper's name<input class="inset" id="ec-name" maxlength="16" placeholder="e.g. Shelter 2" style="width:12em"></label>
+        <button class="btn" type="button" id="ec-pass">NEW DESK PASS</button></div>
+      <div id="ec-passes" class="note"></div>
+      <div id="ec-wait"></div>
+      <div id="ec-recent" class="note"></div>
+      <div class="note" style="margin-top:12px"><b>RF BRIDGE (HF &#8644; VHF)</b> - one radio with MAIN and SUB (IC-9100, IC-9700, IC-910H): MAIN stays on VHF APRS, SUB listens on HF APRS. Packets heard on HF are repeated on VHF; only messages for HF stations and your own position go up to HF.</div>
+      <label class="chk" style="margin:6px 0"><input type="checkbox" data-k="bridge_enabled"> RF bridge on</label>
+      <div class="more-row"><label>HF frequency (MHz, SUB)<input class="inset" data-k="bridge_hf_freq" placeholder="10.1476" style="width:7em"></label>
+        <label>HF modem<select class="inset" data-k="bridge_hf_modem"><option value="300">300 baud (HF APRS)</option><option value="robust">Tradewind Robust</option></select></label>
+        <label>HF packets per hour<input class="inset" data-k="bridge_hf_per_hour" data-num type="number" min="1" max="60" style="width:5em"></label></div>
+      <label class="chk" style="margin:6px 0"><input type="checkbox" data-k="bridge_own_pos"> Send my own position on HF too</label>
+      <div class="note" id="ec-bridge"></div>
+      <div class="note">IC-9100 set-up: SUB on, Windows sound settings &gt; Recording &gt; USB Audio CODEC &gt; Advanced: <b>2 channel</b> (MAIN left, SUB right). The radio transmits on MAIN only, so for an HF packet Tradewind exchanges MAIN and SUB for a moment by CI-V. Check your licence conditions for unattended HF operation before leaving the bridge running.</div>
+    </details>
     <details class="heard" id="pic-box">
       <summary>PICTURES - COFDMTV &amp; SSTV <span id="pic-n"></span></summary>
       <div class="note" id="pic-now" style="margin-top:8px">Pictures are off.</div>
@@ -2108,6 +2131,35 @@ $('#field-close').onclick = ()=>dlg('#field').close();
 $('#field-copy').onclick = ()=>toast(copyText(fieldTxt) ? 'Copied' : 'Could not copy', true);
 $('#field-share').onclick = ()=>shareText('Tradewind field test', fieldTxt);
 
+
+// ---- v3.29 EmComm desk + RF bridge
+let ecSeen = new Set(), ecState = null;
+function ecRender(desk, bridge, internet){
+  const n = $('#ec-n'); if (!n) return;
+  const waiting = desk ? desk.waiting.length : 0;
+  n.textContent = (waiting ? `● ${waiting} WAITING` : '') + (bridge ? ' ● BRIDGE' : '');
+  $('#ec-net').innerHTML = internet === false ? '<b style="color:#ff7b70">Internet is DOWN</b> - chats and the desk go by radio.' : (internet ? 'Internet up.' : '');
+  if (desk){
+    ecState = desk;
+    $('#ec-url').innerHTML = desk.url ? `Desk address for phones on this network: <b>${esc(desk.url)}</b>` : (desk.error ? esc(desk.error) : (desk.open ? 'Press SAVE to open the desk.' : 'Desk closed.'));
+    $('#ec-passes').innerHTML = desk.passes.length ? 'Desk passes: ' + desk.passes.map(p=>`<b>${esc(p.code)}</b> ${esc(p.name)} (${p.used}) <a href="#" data-ecrev="${esc(p.code)}">cancel</a>`).join(' · ') : 'No desk passes yet.';
+    $('#ec-wait').innerHTML = desk.waiting.map(x=>`<div class="note" style="border-left:4px solid ${x.kind==='sos'?'#ff7b70':'#f2cc60'};padding-left:8px;margin-top:6px"><b>${x.kind==='sos'?'SOS':x.kind==='pos'?'POSITION':'MESSAGE'}</b> from ${esc(x.name)} to <b>${esc(x.to)}</b>: ${esc(x.text||'')}${x.lat!=null?` (${x.lat}, ${x.lon})`:''}<br><button class="btn accent" type="button" data-ecapp="${x.id}">APPROVE &amp; SEND</button> <button class="btn" type="button" data-ecdec="${x.id}">DECLINE</button></div>`).join('');
+    $('#ec-recent').innerHTML = desk.recent.length ? 'Recent: ' + desk.recent.slice(-6).reverse().map(x=>`${esc(x.name)} &rarr; ${esc(x.to)}: ${esc(x.status)}`).join(' · ') : '';
+    for (const x of desk.waiting) if (!ecSeen.has(x.id)){ ecSeen.add(x.id); toast(`${x.kind==='sos'?'SOS':'EmComm desk'}: ${x.name} -> ${x.to} waits for APPROVE`); if (x.kind==='sos') $('#ec-box').open = true; }
+  }
+  $('#ec-bridge').innerHTML = bridge ? `Bridge: ${bridge.count.to_vhf} HF&rarr;VHF, ${bridge.count.to_hf} VHF&rarr;HF, ${bridge.count.skipped} skipped · HF ${esc(bridge.hf_freq||'')} MHz${bridge.hf_level_db!=null?` · HF audio ${bridge.hf_level_db} dBFS`:''}${bridge.on_hf.length?' · on HF: '+bridge.on_hf.map(esc).join(', '):''}${bridge.last.length?'<br>'+bridge.last.map(esc).join('<br>'):''}` : '';
+}
+document.addEventListener('click', async e=>{
+  const d = e.target && e.target.dataset; if (!d) return;
+  let body = null;
+  if (d.ecapp) body = {action:'approve', id:+d.ecapp};
+  else if (d.ecdec) body = {action:'decline', id:+d.ecdec};
+  else if (d.ecrev){ e.preventDefault(); body = {action:'revoke', code:d.ecrev}; }
+  else if (e.target.id === 'ec-pass') body = {action:'pass', name: $('#ec-name').value};
+  if (!body) return;
+  const j = await api('/api/desk', body);
+  if (j.ok){ toast(j.msg, true); ecRender(j.desk, null, j.desk.internet); } else toast((j.errors||['Failed'])[0]);
+});
 /* ---------- v3.28 receiver diagnosis ---------- */
 function renderDiag(list){
   const b = $('#diag-box'); if (!b) return;
@@ -2142,6 +2194,7 @@ async function poll(){
   ['#b-bcn','#b-test','#b-chk'].forEach(b=>$(b).disabled = !running);
   drawMatrix(s.matrix);
   renderDiag(s.diag);
+  ecRender(s.desk, s.bridge, s.desk ? s.desk.internet : undefined);
   if (running) alertOpenings(s.matrix); else prevOpen = null;
   if (s.tc){
     if (prevTc !== null && s.tc.seq > prevTc && s.tc.alerts.length){
@@ -3543,6 +3596,10 @@ const HELP = {
   hf_call_format:'Standard CCIR 493-4 is the 4 / 6 digit selcall built into Barrett, Codan, Icom and similar HF radios: Selcall and Beacon calls work with them. Gale, the open Tradewind calling mode, adds your callsign, a signal report, page text, GPS, emergency and telcall, between Tradewind stations. Incoming calls in either format are always decoded.',
   hf_ccir_dots_s:'How long the dot pattern runs before a standard call. A scanning Barrett or Codan needs time to stop on your channel: 6 s is typical, up to 20 s for long scan lists.',
   hf_far_channels:'If the radio you call is scanning, how many channels it scans. Tradewind then sends a preamble of 0.5 s per channel plus 1 s (Barrett\'s rule), so the scanner stops on your channel in time.',
+  emcomm_enabled:'EmComm desk: helpers on this station\'s Wi-Fi / network open the desk page on a phone and send short messages, positions and SOS through this station - no internet needed. Each helper needs a desk pass (NEW DESK PASS).',
+  emcomm_approve:'Keep this on: you are the licensed operator and responsible for every message this station sends. Each desk message waits for APPROVE.',
+  bridge_enabled:'HF <-> VHF APRS gateway on one radio with MAIN and SUB receivers (IC-9100, IC-9700, IC-910H on CI-V). MAIN: VHF APRS; SUB: the HF frequency below.',
+  bridge_hf_freq:'HF APRS frequency for the SUB receiver, e.g. 10.1476 (30 m, 300 baud) - the dial frequency in USB-D.',
   pic_enabled:'Listen for COFDMTV (Shredpix / Assempix) and SSTV pictures in the radio audio, and send pictures. Needs the built-in sound modem.',
   pic_freq:'Where pictures are sent (and watched): e.g. 14.233 USB (20 m digital pictures), 14.230 USB (20 m SSTV) or a free 2 m FM simplex frequency. Never 144.390 or a satellite frequency.',
   pic_carrier:'Centre of the COFDMTV signal in the audio (Hz). 0 = 1500 Hz (1700 Hz for the 3200 Hz-wide mode 10). Both stations do not need the same value - the receiver finds it.',

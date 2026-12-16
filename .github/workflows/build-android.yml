@@ -47,9 +47,20 @@ jobs:
       - name: Build APK in the official Buildozer container
         run: |
           set -o pipefail
-          docker run --rm \
+          # Buildozer installs the newest Android build-tools it sees listed; skip preview (rc) versions,
+          # which sdkmanager can't install (Dec 2026: build-tools 38.0.0rc1 broke every fresh build).
+          docker run --rm --entrypoint bash \
             --volume "$PWD/android_build":/home/user/hostcwd \
-            ghcr.io/kivy/buildozer:latest android debug 2>&1 | tee build.log
+            ghcr.io/kivy/buildozer:latest -c '
+              f=$(python3 -c "import buildozer.targets.android as m; print(m.__file__)") &&
+              python3 - "$f" <<"PY"
+          import sys, re
+          p = sys.argv[1]; s = open(p).read()
+          s = s.replace("build_tools_versions.append(parse(version))",
+                        "build_tools_versions.append(parse(version)) if not parse(version).is_prerelease else None", 1)
+          open(p, "w").write(s)
+          PY
+              buildozer android debug' 2>&1 | tee build.log
 
       # If the build fails, publish the important log lines as public
       # annotations (visible on the run page without signing in).
